@@ -51,7 +51,12 @@ data class AppState(
     val updateAvailable: Boolean = false,
     val updateChecked: Boolean = false,
     // Keepalive state
-    val isKeepaliveRunning: Boolean = false
+    val isKeepaliveRunning: Boolean = false,
+    // ACK summary of the last FCC apply, e.g. "ACKs: 40 ok, 2 rejected, ..."
+    val lastAckSummary: String = "",
+    // FCC diagnostic (per-frame ACK report, copyable for bug reports)
+    val isRunningDiagnostic: Boolean = false,
+    val diagnosticReport: String = ""
 )
 
 /**
@@ -89,6 +94,9 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
          * gates activation. This set only lets us log a helpful note.
          */
         private val MODELS_WITH_4G = setOf("wa341", "wa233", "wa234", "wm630", "wa140")
+
+        /** How long the diagnostic waits for each frame's ACK. */
+        private const val DIAGNOSTIC_ACK_WINDOW_MS = 400
     }
 
     private val _state = MutableStateFlow(AppState())
@@ -214,7 +222,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 log("Auto-FCC: applying FCC mode...")
 
                 val profile = Profiles.load(app, "fcc.json")
-                val success = transport.sendFrames(
+                val report = transport.sendFramesDetailed(
                     frames = profile.frames,
                     rounds = profile.rounds,
                     interFrameDelayMs = profile.interFrameDelay,
@@ -222,12 +230,15 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     readWindowMs = profile.readWindowMs,
                     port = profile.port
                 ) { progress -> update { copy(busyProgress = progress) } }
+                val success = report.allWritesOk
+                logAckReport(report)
 
                 if (success) {
                     update {
                         copy(
                             status = "fcc_enabled",
-                            message = "FCC enabled. Starting keepalive...",
+                            lastAckSummary = report.summary(),
+                            message = "FCC frames sent. Starting keepalive...",
                             isFccEnabled = true,
                             isBusy = false,
                             busyProgress = 1f,
@@ -337,7 +348,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 val profile = Profiles.load(app, "fcc.json")
                 log("Loaded FCC profile: ${profile.frames.size} frames, ${profile.rounds} rounds")
 
-                val success = transport.sendFrames(
+                val report = transport.sendFramesDetailed(
                     frames = profile.frames,
                     rounds = profile.rounds,
                     interFrameDelayMs = profile.interFrameDelay,
@@ -345,12 +356,15 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     readWindowMs = profile.readWindowMs,
                     port = profile.port
                 ) { progress -> update { copy(busyProgress = progress) } }
+                val success = report.allWritesOk
+                logAckReport(report)
 
                 if (success) {
                     update {
                         copy(
                             status = "fcc_enabled",
-                            message = "FCC mode enabled",
+                            message = "FCC frames sent",
+                            lastAckSummary = report.summary(),
                             isFccEnabled = true,
                             isBusy = false,
                             busyProgress = 1f,
@@ -707,6 +721,79 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             } finally {
                 endHardwareOp()
             }
+        }
+    }
+
+    // --- FCC diagnostic ---
+
+    /**
+     * Runs one round of the FCC profile with a long ACK window and records,
+     * per frame, whether the target answered and with which result code.
+     * Also queries controller / aircraft versions so a report from a 0800
+     * aircraft can be compared with one from a 0900 aircraft.
+     *
+     * This DOES send the FCC frames (one round), just like Enable FCC.
+     * It does not change isFccEnabled — it is a measurement, not an apply.
+     */
+    fun runFccDiagnostic() {
+        if (!isControllerReachable()) return
+        if (!beginHardwareOp()) {
+            log("Hardware busy — stop the keepalive or wait for the current operation, then retry the diagnostic.")
+            return
+        }
+        update { copy(isRunningDiagnostic = true, diagnosticReport = "") }
+        log("Running FCC diagnostic...")
+
+        runOnIO {
+            try {
+                val builder = DumlBuilder()
+                // Read-only version inquiries (GENERAL 0x00/0x01).
+                // dst 0 = controller, 3 = aircraft flight controller, 9 = aircraft-side radio.
+                val versions = listOf(0 to "Controller", 3 to "Aircraft FC", 9 to "Aircraft radio").map { (dst, label) ->
+                    val frame = builder.buildFrame(
+                        DumlFrame(sender = 130, cmdType = 32, cmdSet = 0, cmdId = 1, dst = dst, payload = ByteArray(0))
+                    )
+                    val payload = transport.sendAndReceive(frame, 500)
+                    label to if (payload == null || payload.isEmpty()) "no response"
+                    else formatVersionResponse(payload).replace("\n\n", "\n").replace("\n", " | ")
+                }
+
+                val profile = Profiles.load(app, "fcc.json")
+                val report = transport.sendFramesDetailed(
+                    frames = profile.frames,
+                    rounds = 1,
+                    interFrameDelayMs = profile.interFrameDelay,
+                    readWindowMs = DIAGNOSTIC_ACK_WINDOW_MS,
+                    port = profile.port,
+                    waitForAck = true
+                )
+
+                val text = DiagnosticReport.format(
+                    appVersion = APP_VERSION,
+                    controllerModel = _state.value.controllerModel,
+                    port = transport.getDetectedPort(),
+                    aircraftSerial = _state.value.aircraftSerial,
+                    timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()),
+                    versions = versions,
+                    report = report
+                )
+                update { copy(isRunningDiagnostic = false, diagnosticReport = text) }
+                log("FCC diagnostic done — ${report.summary()}")
+            } catch (e: Exception) {
+                log("FCC diagnostic error: ${e.message}")
+                update { copy(isRunningDiagnostic = false, diagnosticReport = "Error: ${e.message}") }
+            } finally {
+                endHardwareOp()
+            }
+        }
+    }
+
+    /** Logs the ACK summary and any frame that was rejected. */
+    private fun logAckReport(report: SendReport) {
+        log(report.summary())
+        report.acks.filter { it.status == AckStatus.ACK_ERROR }.forEach {
+            log("Rejected: frame #${it.index + 1} (set 0x%02x id 0x%02x dst 0x%02x) ret=0x%02x"
+                .format(it.cmdSet, it.cmdId, it.dst, it.retCode ?: 0))
         }
     }
 
