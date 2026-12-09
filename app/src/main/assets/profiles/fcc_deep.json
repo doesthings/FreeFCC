@@ -22,7 +22,7 @@
       "i": 114,
       "d": 6,
       "p": "00000000000100",
-      "note": "RADIO set region param to FCC (01) (dst=REMOTE_RADIO)"
+      "note": "RADIO frame retained in the legacy full sequence; descriptor meaning not asserted"
     },
     {
       "s": 3,
@@ -43,7 +43,7 @@
       "i": 50,
       "d": 111,
       "p": "3131000000",
-      "note": "GENERAL set country code '11' (dst=LB_68013_SKY idx 3)"
+      "note": "GENERAL activation/configuration carrier (frame retained in the legacy full sequence)"
     },
     {
       "s": 3,
@@ -57,28 +57,28 @@
       "i": 48,
       "d": 9,
       "p": "41550000415500000100",
-      "note": "WIFI set channel group AU 2.4G (dst=LB_MCU_SKY)"
+      "note": "WIFI set both-band region descriptor AU (payload contains both band slots)"
     },
     {
       "s": 7,
       "i": 48,
       "d": 9,
       "p": "41550000415500000100",
-      "note": "WIFI set channel group AU 5.8G (dst=LB_MCU_SKY)"
+      "note": "WIFI set both-band region descriptor AU (repeat of the preceding write)"
     },
     {
       "s": 9,
       "i": 39,
       "d": 9,
       "p": "00024800ffff0200000000",
-      "note": "OFDM set 2.4G power limit (dst=LB_MCU_SKY)"
+      "note": "HD-link SDR register write (legacy full sequence)"
     },
     {
       "s": 9,
       "i": 39,
       "d": 9,
       "p": "00026300ffff0300000000",
-      "note": "OFDM set 5.8G power limit (dst=LB_MCU_SKY)"
+      "note": "HD-link SDR register write (legacy full sequence)"
     },
     {
       "s": 7,
@@ -92,7 +92,7 @@
       "i": 25,
       "d": 9,
       "p": "c0",
-      "note": "WIFI set channel flag (dst=LB_MCU_SKY)"
+      "note": "WIFI country-code query frame retained in the legacy full sequence"
     },
     {
       "s": 3,
@@ -113,7 +113,7 @@
       "i": 229,
       "d": 111,
       "p": "323201",
-      "note": "GENERAL set country code '22' (dst=LB_68013_SKY idx 3)"
+      "note": "GENERAL frame retained in the legacy full sequence; descriptor meaning not asserted"
     },
     {
       "s": 3,
@@ -148,7 +148,7 @@
       "i": 114,
       "d": 6,
       "p": "000000000001ff",
-      "note": "RADIO commit region change (dst=REMOTE_RADIO)"
+      "note": "RADIO frame retained in the legacy full sequence; descriptor meaning not asserted"
     },
     {
       "s": 16,
