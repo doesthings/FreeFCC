@@ -378,7 +378,7 @@ class DumlTransport {
 
         // Attempt every frame regardless of earlier failures, but only report
         // success if every single write succeeded — a partial send is a failed
-        // apply, not a success. Matches sendFramesUnix() (4G) in this file.
+        // apply, not a success. Matches sendFramesWlm() in this file.
         val results = mutableListOf<Boolean>()
         val acks = mutableListOf<FrameAck>()
         val totalSends = frames.size * rounds
@@ -457,6 +457,32 @@ class DumlTransport {
         } finally {
             try { socket?.close() } catch (_: IOException) {}
         }
+    }
+
+    /**
+     * Reads the radio's configured region/country code.
+     *
+     * Sends the Wi-Fi country-code query (`07:19`) to the aircraft-side radio
+     * and parses the reply payload for a 2–8 letter code such as `AU` or `DE`.
+     * Two payload variants are tried because the query accepts an optional
+     * band selector; whichever answers first wins.
+     *
+     * @return the region code, or null if the radio did not answer usefully
+     */
+    fun readRegion(readWindowMs: Int = 350): String? {
+        val builder = DumlBuilder()
+        for (payload in listOf(ByteArray(0), byteArrayOf(0xC0.toByte()))) {
+            val frame = try {
+                builder.buildFrame(
+                    DumlFrame(sender = 130, cmdType = 32, cmdSet = 7, cmdId = 0x19, dst = 9, payload = payload)
+                )
+            } catch (_: IllegalArgumentException) {
+                continue
+            }
+            val reply = sendAndReceive(frame, readWindowMs) ?: continue
+            ApplyPolicy.parseRegionCode(reply)?.let { return it }
+        }
+        return null
     }
 
     /**
@@ -735,7 +761,7 @@ class DumlTransport {
         var socket: LocalSocket? = null
         return try {
             socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
-            socket.connect(LocalSocketAddress(UNIX_SOCKET_4G, LocalSocketAddress.Namespace.ABSTRACT))
+            socket.connect(LocalSocketAddress(WLM_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
             true
         } catch (_: IOException) {
             false
@@ -775,90 +801,78 @@ class DumlTransport {
             socket.getOutputStream().apply { write(frame); flush() }
 
             val input = socket.getInputStream()
+            if (!waitForAck) {
+                // Fast path: one read into the shared buffer, then a right-sized
+                // copy. The controller is resource-constrained and this runs 42
+                // times per apply and every keepalive tick, so no per-frame
+                // stream object is allocated here.
+                val n = try { input.read(ackBuffer) } catch (_: IOException) { -1 }
+                return true to if (n > 0) ackBuffer.copyOf(n) else EMPTY_BYTES
+            }
             val acc = ByteArrayOutputStream()
             val buf = ByteArray(2048)
-            if (!waitForAck) {
-                // Wait for the ACK so the controller has time to process, then close.
+            val deadline = System.currentTimeMillis() + readWindowMs
+            while (System.currentTimeMillis() < deadline && acc.size() < 65536) {
                 try {
                     val n = input.read(buf)
-                    if (n > 0) acc.write(buf, 0, n)
-                } catch (_: IOException) {}
-            } else {
-                val deadline = System.currentTimeMillis() + readWindowMs
-                while (System.currentTimeMillis() < deadline && acc.size() < 65536) {
-                    try {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        if (n > 0) {
-                            acc.write(buf, 0, n)
-                            if (DumlBuilder.findResponse(frame, acc.toByteArray()) != null) break
-                        }
-                    } catch (_: IOException) { /* read timeout — keep waiting */ }
-                }
+                    if (n < 0) break
+                    if (n > 0) {
+                        acc.write(buf, 0, n)
+                        if (DumlBuilder.findResponse(frame, acc.toByteArray()) != null) break
+                    }
+                } catch (_: IOException) { /* read timeout — keep waiting */ }
             }
             return true to acc.toByteArray()
-        } catch (_: IOException) { return false to ByteArray(0) }
+        } catch (_: IOException) { return false to EMPTY_BYTES }
         finally { try { socket?.close() } catch (_: IOException) {} }
     }
 
     /**
-     * Sends a single frame via Unix domain socket (abstract namespace).
-     * Used for 4G activation. Fire-and-forget: write, flush, close.
-     * No ACK read — the 4G module doesn't respond on this socket.
-     */
-    private fun sendOneFrameUnix(frame: ByteArray): Boolean {
-        var socket: LocalSocket? = null
-        try {
-            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
-            socket.connect(LocalSocketAddress(UNIX_SOCKET_4G, LocalSocketAddress.Namespace.ABSTRACT))
-
-            socket.getOutputStream().apply { write(frame); flush() }
-            return true
-        } catch (_: IOException) { return false }
-        finally { try { socket?.close() } catch (_: IOException) {} }
-    }
-
-    /**
-     * Sends a list of frames via Unix domain socket for 4G activation.
-     * Fire-and-forget: no ACK read, just write and flush per frame.
+     * Sends a list of frames over the controller's wireless-link datagram
+     * endpoint ([WLM_ABSTRACT]).
      *
-     * Opens ONE abstract-namespace socket for the entire 128-frame burst and
-     * reuses it for every frame, matching the reference app's persistent
-     * relay-session architecture. This avoids 127 redundant socket connect/
-     * close syscalls (one per frame) and is the 1:1 match with the native
-     * relay send path. If the socket cannot be opened (no 4G dongle), returns
-     * false immediately — callers should pre-check with [is4gDonglePresent]
-     * for a better user message.
+     * This path is fire-and-forget: the endpoint does not answer, so a
+     * successful write is the only signal available here. Callers that need
+     * proof must use [readRegion] or [WlmProbe] instead of treating this
+     * return value as a result.
+     *
+     * The socket is opened once and reused for the whole burst, so a 128-frame
+     * 4G burst costs one connect instead of 128. If it cannot be opened, every
+     * frame has failed and the method returns false immediately — callers
+     * should pre-check with [is4gDonglePresent] for a clearer message.
      *
      * Attempts every frame regardless of per-frame write failures, but only
      * returns true if every single write succeeded.
      */
-    fun sendFramesUnix(
+    fun sendFramesWlm(
         frames: List<ByteArray>,
         interFrameDelayMs: Long = 10,
+        rounds: Int = 1,
         onProgress: (Float) -> Unit = {}
     ): Boolean {
-        if (frames.isEmpty()) return false
+        if (frames.isEmpty() || rounds < 1) return false
 
         var socket: LocalSocket? = null
         var allSuccess = true
-        val total = frames.size
+        val total = frames.size * rounds
         var sent = 0
 
         try {
             socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
-            socket.connect(LocalSocketAddress(UNIX_SOCKET_4G, LocalSocketAddress.Namespace.ABSTRACT))
+            socket.connect(LocalSocketAddress(WLM_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
             val out = socket.getOutputStream()
 
-            for (frame in frames) {
-                try {
-                    out.apply { write(frame); flush() }
-                } catch (_: IOException) {
-                    allSuccess = false
+            for (round in 0 until rounds) {
+                for (frame in frames) {
+                    try {
+                        out.apply { write(frame); flush() }
+                    } catch (_: IOException) {
+                        allSuccess = false
+                    }
+                    sent++
+                    onProgress(sent.toFloat() / total)
+                    if (interFrameDelayMs > 0) Thread.sleep(interFrameDelayMs)
                 }
-                sent++
-                onProgress(sent.toFloat() / total)
-                if (interFrameDelayMs > 0) Thread.sleep(interFrameDelayMs)
             }
         } catch (_: IOException) {
             // Socket could not be opened (no 4G dongle) — every frame failed.
@@ -884,7 +898,11 @@ class DumlTransport {
         return out
     }
 
+    /** Reused ACK read buffer — one read per fast-path frame, no per-frame stream. */
+    private val ackBuffer = ByteArray(2048)
+
     companion object {
+        private val EMPTY_BYTES = ByteArray(0)
         private const val HOST = "127.0.0.1"
         const val PORT = 40009       // Standard DUML proxy port (FCC, CE, device info)
         const val PORT_LED = 40007   // LED control port
@@ -893,7 +911,8 @@ class DumlTransport {
         const val PORT_ALT_3 = 8903
         const val PORT_ALT_4 = 8904
         // 4G frames go via Unix domain socket, not TCP
-        private const val UNIX_SOCKET_4G = "/duss/mb/0x205"
+        /** Wireless-link datagram endpoint used by the region switch and 4G bursts. */
+        private const val WLM_ABSTRACT = "/duss/mb/0x205"
 
         /** TCP connect timeout for all socket opens to the DUML proxy. */
         private const val CONNECT_TIMEOUT_MS = 2000

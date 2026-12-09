@@ -48,6 +48,51 @@ data class UpdateInfo(
     }
 }
 
+/**
+ * True if [header] starts with the ZIP local-file-header signature
+ * `PK\x03\x04` — the first bytes of every APK (an APK is a ZIP archive).
+ * Anything else (an HTML error page, a truncated file, an empty file)
+ * is not a valid APK and must be refused.
+ */
+internal fun hasApkZipSignature(header: ByteArray): Boolean {
+    if (header.size < 4) return false
+    return header[0] == 0x50.toByte() &&
+        header[1] == 0x4B.toByte() &&
+        header[2] == 0x03.toByte() &&
+        header[3] == 0x04.toByte()
+}
+
+/**
+ * Size gate for a downloaded update.
+ *
+ * Rules:
+ *  - Every known expected size must equal the number of bytes actually
+ *    written. The known sizes are `contentLength` (HTTP response header)
+ *    and `apkSize` (release metadata), each counted only when > 0
+ *    (`contentLength` is -1 when the server sent no length). Any
+ *    disagreement means the download was truncated or the file changed
+ *    underneath us — refuse it.
+ *  - When the server provided no SHA-256 digest there is no digest to
+ *    verify against, so the download is accepted only if the byte count
+ *    exactly matches the release-metadata size (`apkSize > 0`). A
+ *    matching Content-Length alone is not enough: it is the same
+ *    server's claim about the same response, not an independent
+ *    cross-check.
+ */
+internal fun sizesAcceptable(
+    downloadedBytes: Long,
+    contentLength: Long,
+    apkSize: Long,
+    hasSha256: Boolean,
+): Boolean {
+    val knownSizes = listOf(contentLength, apkSize).filter { it > 0 }
+    if (knownSizes.any { it != downloadedBytes }) return false
+    if (!hasSha256) {
+        return apkSize > 0 && downloadedBytes == apkSize
+    }
+    return true
+}
+
 object UpdateChecker {
 
     private const val REPO = "doesthings/FreeFCC"
@@ -117,8 +162,11 @@ object UpdateChecker {
     /**
      * Downloads the APK file to the app cache directory.
      * Calls onProgress with bytes downloaded / total bytes.
-     * Verifies the SHA-256 digest if the GitHub release provided one.
-     * Returns the downloaded file, or null on failure (including hash mismatch).
+     * Verifies the SHA-256 digest if the GitHub release provided one, checks
+     * the byte count against every known expected size, and requires the
+     * ZIP signature (PK\x03\x04) at the start of the file.
+     * Returns the downloaded file, or null on any failure (hash or size
+     * mismatch, missing signature, ...) — refused files are deleted.
      */
     fun downloadApk(context: Context, info: UpdateInfo, onProgress: (Float) -> Unit): File? {
         var conn: HttpURLConnection? = null
@@ -132,15 +180,16 @@ object UpdateChecker {
 
             if (conn.responseCode != 200) return null
 
-            val totalBytes = conn.contentLengthLong.coerceAtLeast(1L)
+            val contentLength = conn.contentLengthLong // -1 when the server sent no length
+            val totalBytes = contentLength.coerceAtLeast(1L)
             val outputDir = File(context.cacheDir, "updates").apply { mkdirs() }
             val outputFile = File(outputDir, "freefcc_update.apk")
             val md = info.sha256?.let { MessageDigest.getInstance("SHA-256") }
 
+            var downloaded = 0L
             FileOutputStream(outputFile).use { fos ->
                 conn.inputStream.use { input ->
                     val buffer = ByteArray(8192)
-                    var downloaded = 0L
                     while (true) {
                         val read = input.read(buffer)
                         if (read <= 0) break
@@ -161,6 +210,29 @@ object UpdateChecker {
                     outputFile.delete()
                     return null
                 }
+            }
+            // Size and format gates: refuse truncated downloads and anything
+            // that is not a ZIP/APK (e.g. an HTML error page saved as .apk).
+            // See sizesAcceptable() for the exact rules, including the
+            // no-SHA-256 rule.
+            if (!sizesAcceptable(downloaded, contentLength, info.apkSize, info.sha256 != null)) {
+                Log.w("FreeFCC-Update", "downloadApk refused: size mismatch (downloaded=$downloaded, contentLength=$contentLength, apkSize=${info.apkSize}, hasSha256=${info.sha256 != null})")
+                outputFile.delete()
+                return null
+            }
+            val header = ByteArray(4)
+            var headerLen = 0
+            outputFile.inputStream().use { ins ->
+                while (headerLen < header.size) {
+                    val n = ins.read(header, headerLen, header.size - headerLen)
+                    if (n <= 0) break
+                    headerLen += n
+                }
+            }
+            if (!hasApkZipSignature(header.copyOf(headerLen))) {
+                Log.w("FreeFCC-Update", "downloadApk refused: not a ZIP/APK signature")
+                outputFile.delete()
+                return null
             }
 
             outputFile

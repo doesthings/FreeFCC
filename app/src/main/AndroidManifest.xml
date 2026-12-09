@@ -4,7 +4,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
@@ -38,6 +38,11 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- exported=true is required for BOOT_COMPLETED delivery (system broadcasts
+             bypass manifest exported rules pre-API 31 in any case). The receiver
+             itself ignores any action other than BOOT_COMPLETED and only acts when
+             the user's auto-FCC preference is enabled. Do not add a signature
+             permission here — it would break boot delivery. -->
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"

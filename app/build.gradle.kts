@@ -12,10 +12,10 @@ android {
 
     defaultConfig {
         applicationId = "com.freefcc.app"
-        minSdk = 29
+        minSdk = 25
         targetSdk = 35
-        versionCode = 22
-        versionName = "1.5.5"
+        versionCode = 23
+        versionName = "1.6.0"
     }
 
     val keystorePropsFile = rootProject.file("keystore.properties")

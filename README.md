@@ -8,7 +8,7 @@
 [![GitHub release](https://img.shields.io/github/v/release/doesthings/FreeFCC?style=flat-square)](https://github.com/doesthings/FreeFCC/releases)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20project-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/freefcc)
 
-A free and open-source Android app that unlocks FCC mode, sends 4G activation frames, and queries device info on DJI smart controllers with a screen (RC2, RC Pro 2, RC Plus). No server. No license. No tracking. Just raw DUML commands from JSON profile files.
+A free and open-source Android app that switches the radio region on DJI smart controllers with a screen, sends 4G activation and deactivation frames, controls aircraft LEDs, and queries device info. No server. No license. No tracking. Just raw DUML commands from JSON profile files.
 
 </div>
 
@@ -30,11 +30,12 @@ A free and open-source Android app that unlocks FCC mode, sends 4G activation fr
 
 | Feature | Description |
 |---------|-------------|
-| **FCC Unlock** | Switches the radio from CE to FCC mode for higher power and more channels |
-| **4G Activation** | Sends 4G activation frames to the aircraft (serial read at runtime) — no status readback, experimental |
+| **FCC Unlock** | Writes the region descriptor and reads it back — reports "verified" only when the readback matches; otherwise reports "sent" and (by default) falls back to the full frame set |
+| **4G Activation / Deactivation** | Sends 4G activation or deactivation frames (aircraft serial read at runtime) and reads the radio's link mode back when available |
 | **LED Control** | Turn aircraft arm LEDs on or off (requires DJI Fly running with aircraft connected) |
-| **Device Info** | Queries the controller for hardware and firmware version |
+| **Device Info + FCC Diagnostic** | Queries the controller for hardware and firmware version; the Info tab also has a diagnostic that produces a copyable per-frame report for bug reports |
 | **Auto-FCC** | Toggle to automatically connect and apply FCC every time the app opens |
+| **Keepalive** | Re-applies the short region switch every 2 seconds while enabled, so DJI Fly reconnecting does not reset the region to CE |
 | **Auto-Updater** | Checks GitHub for new releases and lets you download/install from the app |
 | **Offline** | Everything runs locally. No internet, no server, no tracking (except update check) |
 | **Open Profiles** | Command frames are plain JSON files you can inspect and edit |
@@ -42,38 +43,62 @@ A free and open-source Android app that unlocks FCC mode, sends 4G activation fr
 
 > **Note on altitude/distance/NFZ unlock:** This is **not possible** via DUML commands alone. The 120m CE altitude limit is enforced by the **DJI Fly app** via a C0 class runtime flag that overrides flight controller parameters on every connection. No FCC unlock app can bypass this — it requires modifying the DJI Fly app itself or flashing patched firmware. DUML parameter writes (cmd_set=3, cmd_id=0xF9) set the FC values, but the Fly app overrides them on every reconnect. There are three separate altitude layers (C0 class cap from the Fly app, no-GPS/ATTI ceiling from firmware, novice/beginner mode from firmware); only the firmware layers are DUML-addressable, and only the C0 class cap is the 120m limit users actually hit. There is no known way to bypass the C0 cap without modifying the DJI Fly app or flashing patched firmware.
 
-## Download
+## Download &amp; install
+
+> **Upgrading from v1.5.3 or older? Uninstall FreeFCC first.** The signing key changed in v1.5.4. Android treats a differently-signed update as a conflict, so the old copy must be removed before the new APK will install. You will lose app settings such as the cached aircraft serial and Auto-FCC toggle — re-enable them after installing.
 
 | Download | Link |
 |----------|------|
-| FreeFCC App (APK) | [GitHub Releases](https://github.com/doesthings/FreeFCC/releases) or [freefcc.pages.dev](https://freefcc.pages.dev) |
-| Helper Apps (zip) | [freefcc.pages.dev/downloads/freefcc-helpers.zip](https://freefcc.pages.dev/downloads/freefcc-helpers.zip) |
+| FreeFCC App (APK) | [Direct APK download](https://github.com/doesthings/FreeFCC/releases/latest/download/app-release.apk) · [GitHub Releases](https://github.com/doesthings/FreeFCC/releases) · [freefcc.pages.dev](https://freefcc.pages.dev) |
+| Helper Apps (zip) | No helper-apps zip is published as a GitHub release asset — see the [releases page](https://github.com/doesthings/FreeFCC/releases) or [freefcc.pages.dev/downloads/freefcc-helpers.zip](https://freefcc.pages.dev/downloads/freefcc-helpers.zip) |
 
-You need both. The helper apps let you sideload FreeFCC onto the RC2.
+FreeFCC runs on Android 7.1 (API 25) and newer.
+
+On controllers that already have a working package installer, you can install the APK directly. On an RC 2 without one, sideload the helper apps from the SD card as described in [Install Guide](#install-guide) — you need both the APK and (where required) the helpers.
+
+> **Firmware warning:** On aircraft firmware **01.00.0900** (Mini 5 Pro, Avata 360) and **01.00.1000** (Mavic 4 Pro), the FCC region switch may not take effect even though the frames are sent. FreeFCC now reads the region back after writing and tells you whether the switch **verified** or was only **sent**. If it does not verify on those firmwares, use the **FCC Diagnostic** on the Info tab — it produces a copyable report you can paste into a bug report. LED and 4G are unaffected on those firmwares.
+
 
 ## Compatibility
 
-**Tested on DJI RC2 and RC Pro 2.** The app installs directly on both controllers — no special launcher needed for FCC mode. The [freefcc-launcher](https://github.com/doesthings/freefcc-launcher) is only needed if you want 4G support on RC Pro 2 / RC Plus.
+### Controllers
 
-| Drone | Controller | FCC | 4G | LED | Status |
-|-------|-----------|-----|-----|-----|--------|
-| DJI Mini 5 Pro | RC2 | Yes | No (no cellular module) | Yes | FCC + LED working |
-| DJI Mini 4 Pro | RC2 | Yes | No (no cellular module) | Not tested | FCC working |
-| DJI Mavic 4 Pro | RC Pro 2 | Yes | Yes (Cellular Dongle 2) | Not tested | FCC working |
-| DJI Air 3S | RC2 | Yes | No (no cellular module) | Not tested | FCC working |
-| DJI Neo 1 | RC2 | Yes | No (no cellular module) | Not tested | FCC working |
-| DJI Neo 2 | RC2 | Yes | No (no cellular module) | Not tested | FCC working |
-| DJI Avata 360 | RC2 | Yes | No (no cellular module) | Not tested | FCC working |
-| DJI Matrice 350 | RC Plus | Yes | Yes (Cellular Dongle 2) | Not tested | FCC should work |
-| DJI Inspire 3 | RC Plus | Yes | Yes (Cellular Dongle 2) | Not tested | FCC should work |
-| Other RC2 aircraft | RC2 | Should work | Unknown | Unknown | FCC profile is universal |
-| RC Pro 2 / RC Plus | All | Direct install | Use [freefcc-launcher](https://github.com/doesthings/freefcc-launcher) for 4G | - | FCC works without launcher |
+| Controller | Code | Supported |
+|------------|------|-----------|
+| DJI RC 2 | rc331 | Yes |
+| DJI RC Pro 2 | rc520 | Yes |
+| DJI RC Pro | rm510 | Yes |
+| DJI RC Plus | rm700 | Yes |
+| DJI Smart Controller | rm330 | Yes |
 
-4G activation is enterprise-only: it requires a DJI Cellular Dongle 2 physically connected to the aircraft. The Mini series does not have a cellular module and cannot accept 4G activation frames. FreeFCC checks the aircraft model code before sending 4G frames and refuses early if the model is not in the 4G-capable set (`wa341` Mavic 4 Pro, `wa233`/`wa234` Matrice 300/350, `wm630` Inspire 3, `wa140`). 4G activation on the Mavic 4 Pro requires the [freefcc-launcher](https://github.com/doesthings/freefcc-launcher) on RC Pro 2 / RC Plus.
+Not supported: the DJI RC (first generation, with a built-in screen) and the RC-N1 / RC-N2 / RC-N3 phone controllers. Those do not expose the local link the app needs to reach the radio, so FreeFCC cannot write the region switch on them. If you are unsure which controller you have, the app shows the detected device code on the Info tab.
+
+### Aircraft
+
+FCC / LED / 4G below is as reported by users on the listed combinations with a supported controller. "Not tested" means no report on file, not that it is known to fail.
+
+| Drone | FCC | LED | 4G | Notes |
+|-------|-----|-----|----|-------|
+| DJI Mini 5 Pro | Yes | Yes | No — no cellular option reported | FCC + LED working |
+| DJI Mini 4 Pro | Yes | Not tested | Yes — Cellular Dongle 2 with mounting kit | FCC working |
+| DJI Air 3 | Yes | Not tested | Yes — Cellular Dongle 2 (per DJI's listed compatibility) | Not tested |
+| DJI Air 3S | Yes | Not tested | Yes — Cellular Dongle 2 (per DJI's listed compatibility) | FCC working |
+| DJI Mavic 4 Pro | Yes | Not tested | Yes — Cellular Dongle 2 | FCC working; note the firmware warning above for 01.00.1000 |
+| DJI Avata 360 | Yes | Not tested | No — no cellular option reported | FCC working; note the firmware warning above for 01.00.0900 |
+| DJI Neo | Yes | Not tested | No — no cellular option reported | FCC working |
+| DJI Neo 2 | Yes | Not tested | No — no cellular option reported | FCC working |
+| DJI Flip | Yes | Not tested | No — no cellular option reported | Reported working |
+| DJI Lito X1 | Yes | Not tested | No — no cellular option reported | Reported working |
+| DJI Mavic 3 family | Yes | Not tested | Not tested | Reported working |
+| DJI Inspire 3 | Yes | Not tested | Yes — Cellular Dongle 2 | FCC reported working |
+| DJI Matrice 4T | Yes | Not tested | Yes — Cellular Dongle 2 (per DJI's listed compatibility) | Reported working |
+
+4G requires a DJI Cellular Dongle 2 physically connected to the aircraft. The Mini 4 Pro works with the Cellular Dongle 2 plus its mounting kit — earlier versions of this page wrongly claimed the Mini series has no cellular module. The app checks that the dongle endpoint is connectable before sending any 4G frames, and reads the radio's link mode back afterwards when the controller exposes it. The model-code list in the app is advisory only and does not block 4G when a dongle is detected.
 
 Tested on DJI RC 2 firmware v10.00.0700 and DJI RC Pro 2. Older firmware versions should also work, and future versions will likely continue to work unless DJI patches the DUML param write path.
 
-If you test it on a model or firmware version not listed here, please [open an issue](https://github.com/doesthings/FreeFCC/issues) and let me know.
+If you test it on a model or firmware version not listed here, please [open an issue](https://github.com/doesthings/FreeFCC/issues) and let me know — include the FCC Diagnostic report from the Info tab if the region did not verify.
+
 
 ## Install Guide
 
@@ -118,20 +143,28 @@ Now swiping right-to-left on the screen opens the launcher.
 
 Swipe from the right edge to open ATV Launcher. Open the Files app, find your folder, tap `FREEFCC.apk`, and install it.
 
+### Troubleshooting install problems
+
+- **"This user is not allowed to install apps"** — this is a device policy on that controller, not an error in the APK. The same policy applies to every sideloaded app, so retrying the same installer will keep failing. Use the SD-card route above: put the APK on a microSD card formatted in the controller, open it with the PackageInstaller/FileManager helpers from the SD card, and install from there. The in-app updater uses this same path when the system installer is unavailable: it copies the downloaded APK to accessible storage and hands it to the package installer, and if no installer is registered it tells you to sideload the PackageInstaller helper from the SD card and reboot.
+- **Some firmware versions block third-party installers outright.** No installer choice on the device can override that. If the firmware on your controller refuses every sideload, install from a firmware version that allows it, or ask for help in [GitHub Issues](https://github.com/doesthings/FreeFCC/issues) with your controller model and firmware version — include the FCC Diagnostic report from the Info tab if you get that far.
+- **Settings will not open to grant "Install unknown apps"** — install via the SD card + FileManager instead of the in-app updater.
+
+
 ## How to Use
 
 1. Power on the drone and link it to the controller
 2. Open FreeFCC and tap **Connect**
-3. Tap **Enable FCC Mode** and wait for the green checkmark
-4. For 4G: tap **Send 4G Activation Frames** (the drone needs to be connected so the app can read its serial number). The app only confirms all frames were written successfully — it cannot confirm the aircraft activated 4G, since the socket doesn't respond. Check the DJI Fly app or the Cellular Dongle itself.
-   > **Note:** 4G activation has not been tested on hardware yet. The frame format is based on the documented DUML protocol, but I have not confirmed it works in practice. If you try it, please [open an issue](https://github.com/doesthings/FreeFCC/issues) with the result.
+3. Tap **Enable FCC Mode**. The app writes the short region switch, reads the region back, and only then says it **verified**. If the readback does not confirm the switch, it reports **sent** and (by default) automatically falls back to the full frame set, then reads back again.
+4. For 4G: tap **Send 4G Activation Frames** (the drone needs to be connected so the app can read its serial number). The app sends 128 frames with the activation flag set, then reads the radio's link mode back when available and tells you what it reported. To turn 4G off, tap **Stop 4G** — the same frames are sent with the activation flag cleared. If the link mode cannot be read, check the DJI Fly app or the Cellular Dongle itself.
 5. To stop: tap **Stop FCC Mode** to restore CE
 6. For LED: tap **LED ON** or **LED OFF** (requires DJI Fly running with aircraft connected)
-7. The **Info** tab lets you query the controller's hardware and firmware version
+7. The **Info** tab lets you query the controller's hardware and firmware version and run the **FCC Diagnostic**, which produces a copyable per-frame report (ACK / rejected / no reply, with result codes) for bug reports
 
 ## How Do I Know If It Worked?
 
-Open the DJI Fly app and go to the Transmission tab. Look at the horizontal bar around -90 dBm:
+First, check FreeFCC itself: it only claims **verified** when the region readback matches what you asked for. **Sent** means the frames went out but the radio could not confirm the new region — on aircraft firmware 01.00.0900 (Mini 5 Pro, Avata 360) and 01.00.1000 (Mavic 4 Pro) the switch may not take effect at all; run the Info-tab diagnostic and attach its report to a bug report.
+
+You can also confirm visually in the DJI Fly app. Open the Transmission tab and look at the horizontal bar around -90 dBm:
 
 - If it lines up with the **1km mark**, your drone is in **CE mode**
 - If it falls **below** the 1km mark (extends further), your drone is in **FCC mode**
@@ -171,23 +204,31 @@ Every contribution helps cover server costs and keeps development going. Thank y
 
 ## How It Works
 
-The app sends DUML commands to the controller's local TCP proxy at `127.0.0.1:40009`. DUML is DJI's internal command protocol, publicly documented in the [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) project.
+The app reaches the radio over two local paths: the controller's wireless-link datagram endpoint, and the DUML TCP proxy at `127.0.0.1:40009`. Which path a controller uses depends on the hardware — RC Pro (`rm510`) and RC Plus (`rm700`) go through the DUML proxy, the others try the wireless-link endpoint first — and the app falls back to the other path if the first one cannot be reached. DUML is DJI's internal command protocol, publicly documented in the [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) project.
 
-Each command is a small binary packet with a magic byte (`0x55`), a header with sender and receiver info, a payload, and two CRC checksums. The app builds these packets from JSON profile files and sends them over TCP, one packet per connection.
+Each command is a small binary packet with a magic byte (`0x55`), a header with sender and receiver info, a payload, and two CRC checksums. The app builds these packets from JSON profile files and sends them over the local link.
 
-### FCC Profile
+### Region switch and verification
 
-21 frames sent in 2 rounds with 10ms between each frame and 100ms between rounds. The sequence enters service mode, sets the radio region to FCC, writes channel groups and power limits, commits the change, and exits service mode. The same 21 frames work on every DJI aircraft model tested (Mini 5 Pro, Mini 4 Pro, Mavic 4 Pro, Air 3S, Neo, Avata 360). The frames are byte-for-byte identical to the universal sequence documented in the dji-firmware-tools project. The full 2-round apply completes in under 1 second on a healthy RC link.
+The short switch is a 5-frame set that writes only the radio's region descriptor (including its band-selection fields) — it does not touch flight-controller parameters. After writing, the app reads the region back from the radio:
+
+- **Verified** — the readback matches the requested region. Only then does the app say the switch is active.
+- **Sent** — the frames were written (and, on the DUML-proxy path, acknowledged), but no matching readback could be obtained. The app reports "sent", never "active".
+- **Mismatch** — the readback still shows the other region.
+- **Failed** — no frame could be written at all; check the drone link.
+If the short switch does not verify and the full-frame-set fallback is left enabled (the default), the app then sends the full 21-frame set — service mode, region, channel groups and power limits, commit, exit service mode — and reads the region back again. CE restore uses the short 5-frame CE set only, with no full-frame-set fallback.
+
+The keepalive service re-applies the short switch every 2 seconds while it is running. That is the small region switch only, not the full frame set.
 
 ### 4G Profile
 
-128 frames sent in a single round with 10ms between each. Each frame carries the aircraft's serial number in its payload. The serial is read from the controller at runtime by listening for telemetry on the DUML socket.
+128 frames are generated at runtime (one round, 10 ms between frames), each carrying the aircraft's serial number in its payload and an activation flag byte (`01` = activate, `00` = deactivate). The serial is read from the controller at runtime by listening for telemetry on the DUML socket; it is cached in SharedPreferences across sessions, and a manually entered serial takes priority.
 
-**4G is enterprise-only.** Only aircraft that accept the DJI Cellular Dongle 2 support 4G activation: Mavic 4 Pro (`wa341`), Matrice 300/350 series (`wa233`/`wa234`), and Inspire 3 (`wm630`). The Mini series (`wa150`, `wa140`, `wm16x`) does not have a cellular module and will reject the frames. FreeFCC checks the aircraft model code before sending and refuses early if the model is not in the 4G-capable set.
+**4G requires the dongle.** Only aircraft with a DJI Cellular Dongle 2 attached can use it: Mavic 4 Pro (`wa341`), Matrice 300/350 series (`wa233`/`wa234`), and Inspire 3 (`wm630`) among others, and the Mini 4 Pro (`wa140`) with its Cellular Dongle 2 mounting kit. Earlier versions of this page wrongly said the Mini series has no cellular module. The model's code list in the app is advisory only — the authoritative gate is whether the dongle endpoint is connectable, and the app proceeds whenever a dongle is detected.
 
-**How the 4G activation frames are sent:**
+**How the 4G frames are sent:**
 
-Unlike FCC which goes through the standard DUML TCP proxy on port 40009, 4G frames are sent via a Unix domain socket at `/duss/mb/0x205` (abstract namespace). This is a separate DJI internal command bus that talks directly to the cellular/4G module. The app opens a new `LocalSocket` connection for each frame, writes the frame bytes, flushes, and closes. No ACK is read back since the 4G module does not respond on this socket — the app can only confirm the frames were written, never that the aircraft actually activated 4G. Before sending, the app checks that the socket is connectable; if it is not, it tells the user to attach the Cellular Dongle 2 rather than failing 128 times.
+Unlike the region switch, which can go over the wireless-link endpoint or the DUML proxy, 4G frames are sent via a Unix domain socket at `/duss/mb/0x205` (abstract namespace). This is a separate DJI internal command bus that talks directly to the cellular/4G module. The app writes the frame bytes over that socket and confirms only that the writes succeeded — the 4G module does not acknowledge on this socket. Before sending, the app checks that the socket is connectable; if it is not, it tells you to attach the Cellular Dongle 2 rather than failing 128 times. Before and after sending, it also reads the radio's link mode back when the controller exposes it and reports what the radio says (HYBRID = 4G link active, SDR = no 4G link); if no link mode can be read, it says so instead of guessing.
 
 The frame format is:
 - `sender = 2` (CAMERA)
@@ -195,11 +236,12 @@ The frame format is:
 - `cmd_set = 81` (0x51, 4G command set)
 - `cmd_id = 0..127` (sequential, one per frame)
 - `dst = 238` (0xEE, OFDM_GROUND index 7)
-- `payload = 000000 + ASCII(aircraft_serial)`
+- `payload = 00 00 <activation flag> + ASCII(aircraft_serial)` — 3-byte prefix; the third byte is the activation flag (`01` on, `00` off)
 
-The aircraft serial is probed by listening on TCP port 40009 for telemetry data. The serial format is typically `1581XXXXXXXXXXX` (16-20 uppercase alphanumeric characters — the factory serial printed on the airframe). If the full serial is not found within the listen window, the app falls back to the shorter model code pattern `W[AM]xxx` (e.g. `WA341`, `WM630`). The captured 4G profile uses the short model-code form (`WA341TEST`), so the fallback is sufficient for 4G. The serial is cached in SharedPreferences across sessions so the user does not have to re-probe every launch.
+The aircraft serial is probed by listening on TCP port 40009 for telemetry data. The serial format is typically `1581XXXXXXXXXXX` (16-20 uppercase alphanumeric characters — the factory serial printed on the airframe). If the full serial is not found within the listen window, the app falls back to the shorter model code pattern `W[AM]xxx` (e.g. `WA341`, `WM630`). The serial is cached in SharedPreferences across sessions so the user does not have to re-probe every launch.
 
-4G activation requires a DJI Cellular Dongle 2 to be physically connected to the aircraft. Without the dongle, the Unix socket `/duss/mb/0x205` will not exist and the frames will fail to send. FreeFCC detects this with a fast pre-check before sending any frames.
+4G activation and deactivation both require a DJI Cellular Dongle 2 to be physically connected to the aircraft. Without the dongle, the Unix socket `/duss/mb/0x205` will not exist and the frames will fail to send. FreeFCC detects this with a fast pre-check before sending any frames.
+
 
 ### Profile Format
 
@@ -234,15 +276,22 @@ The frames are plaintext on the local socket with no encryption. Once captured, 
 ```
 app/src/main/
   assets/profiles/
-    fcc.json          21 frames, FCC unlock
-    ce_restore.json    1 frame, reset to factory region
-    4g.json           128 frames, 4G activation
+    fcc.json          5 frames, short FCC region switch
+    fcc_deep.json     21 frames, full FCC frame set (fallback)
+    ce_restore.json    5 frames, CE region restore
+    fcc_keepalive.json 4 frames, keepalive profile asset
+    4g.json           128 frames generated at runtime, 4G activation/deactivation
     device_info.json   1 frame, version inquiry
     led_on.json        1 frame, LED on (port 40007)
     led_off.json       1 frame, LED off (port 40007)
   java/com/freefcc/app/
-    DumlTransport.kt  Frame builder (CRC-8/16) + TCP socket I/O
+    DumlTransport.kt   Frame builder (CRC-8/16) + TCP / wireless-link socket I/O
     Profiles.kt        JSON profile loader
+    RegionApplier.kt   Region switch + readback orchestration
+    ApplyPolicy.kt     Decides verified / sent / mismatch / failed
+    WlmProbe.kt        Reads the radio link mode (SDR / TRANSITIONAL / HYBRID)
+    DiagnosticReport.kt Copyable per-frame FCC diagnostic report
+    FccKeepaliveService.kt 2-second keepalive loop
     FccViewModel.kt    State management + business logic
     MainActivity.kt    Compose UI with animations
   res/
@@ -290,7 +339,7 @@ Release builds are **unsigned** by default. To produce a signed release APK, cre
 
 CI builds can sign via repository secrets instead of the local file: set `SIGNING_STORE_FILE`, `SIGNING_STORE_PASSWORD`, `SIGNING_KEY_ALIAS`, `SIGNING_KEY_PASSWORD` (and `SIGNING_KEYSTORE_B64` as a base64-encoded keystore) in GitHub Actions.
 
-> **Important:** Previous releases (v1.4.01 and earlier) were signed with Android's shared debug certificate. This has been fixed — release builds no longer fall back to the debug key. If you installed an older debug-signed APK, you will need to uninstall it before installing an APK signed with a new key.
+> **Important:** Builds before v1.5.4 were signed with a different key (v1.4.01 and earlier used Android's shared debug certificate). If you installed a pre-v1.5.4 APK, uninstall it before installing the current release — Android will not update an app signed with a different key in place. See the upgrade warning at the top of [Download &amp; install](#download--install).
 
 ## License
 

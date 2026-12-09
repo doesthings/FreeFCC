@@ -74,10 +74,11 @@ object Profiles {
     }
 
     /**
-     * Builds the 4G activation profile at runtime. Unlike static profiles,
-     * 4G frames include the aircraft serial in each payload.
+     * Builds the 4G profile at runtime. Unlike static profiles, 4G frames
+     * include the aircraft serial in each payload, and the last byte of the
+     * payload prefix is the activation flag (`01` on, `00` off).
      */
-    fun load4g(context: Context, aircraftSerial: String): Profile {
+    fun load4g(context: Context, aircraftSerial: String, activate: Boolean = true): Profile {
         val json = readAsset(context, "profiles/4g.json")
         val obj = JSONObject(json)
 
@@ -92,7 +93,9 @@ object Profiles {
         val cmdSet = obj.getInt("cmd_set")
         val cmdIdStart = obj.getInt("cmd_id_start")
         val dst = obj.getInt("dst")
-        val prefix = hexToBytes(obj.getString("payload_prefix_hex"))
+        val prefix = hexToBytes(obj.getString("payload_prefix_hex")).also {
+            if (it.isNotEmpty()) it[it.size - 1] = if (activate) 0x01 else 0x00
+        }
 
         // Build the payload: prefix + ASCII serial
         val serialBytes = aircraftSerial.toByteArray(Charsets.US_ASCII)
