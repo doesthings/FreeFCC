@@ -114,6 +114,28 @@ class ApplyPolicyTest {
         assertEquals(ApplyOutcome.SENT, verdict.outcome)
     }
 
+    @Test
+    fun decide_unsupportedReadback_isSentNotVerified() {
+        // A non-European letter run is not automatically FCC evidence.
+        val verdict = ApplyPolicy.decide(
+            Region.FCC,
+            writesOk = true,
+            acked = 5,
+            rejected = 0,
+            readback = "ZZ"
+        )
+        assertEquals(ApplyOutcome.SENT, verdict.outcome)
+    }
+
+    @Test
+    fun isSupportedRegionCode_knownAndUnknownCodes() {
+        assertTrue(ApplyPolicy.isSupportedRegionCode("AU"))
+        assertTrue(ApplyPolicy.isSupportedRegionCode("DE"))
+        assertTrue(ApplyPolicy.isSupportedRegionCode("JP"))
+        assertFalse(ApplyPolicy.isSupportedRegionCode("ZZ"))
+        assertFalse(ApplyPolicy.isSupportedRegionCode("A"))
+    }
+
     // ---- isEurope ---------------------------------------------------------
 
     @Test

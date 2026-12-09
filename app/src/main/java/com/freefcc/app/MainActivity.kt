@@ -55,7 +55,7 @@ private val Amber = Color(0xFFF59E0B)
 private val Red = Color(0xFFEF4444)
 private val TextWhite = Color(0xFFF0F4FF)
 private val TextGray = Color(0xFF7A85A3)
-private val TextDim = Color(0xFF4A5374)
+private val TextDim = Color(0xFF8A94AD)
 
 private val BottomNavHeight = 72.dp
 

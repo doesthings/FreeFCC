@@ -44,6 +44,21 @@ object ApplyPolicy {
     )
 
     /**
+     * Region codes this app can interpret. A reply outside this set must not
+     * be silently classified as FCC merely because it is not European.
+     */
+    private val SUPPORTED_REGION_CODES = CE_REGION_CODES + setOf(
+        "AU", "NZ", "US", "CA", "MX", "BR", "AR", "CL", "CO", "PE", "JP", "KR",
+        "CN", "TW", "HK", "SG", "MY", "TH", "VN", "ID", "PH", "IN", "PK", "BD",
+        "LK", "NP", "ZA", "NG", "KE", "EG", "MA", "DZ", "TN", "IL", "AE", "SA",
+        "QA", "KW", "OM", "JO", "LB", "TR", "RU", "UA", "KZ", "UZ", "AZ", "GE",
+        "AU", "NZ", "US", "USA", "CA", "MX", "BR", "AR", "CL", "CO", "PE", "JP", "KR",
+    )
+
+    internal fun isSupportedRegionCode(code: String): Boolean =
+        code.length in 2..8 && code.uppercase() in SUPPORTED_REGION_CODES
+
+    /**
      * @param requested region the user asked for
      * @param writesOk  true only if every frame write succeeded
      * @param acked     frames that came back with a success result code
@@ -61,12 +76,19 @@ object ApplyPolicy {
             return ApplyVerdict(ApplyOutcome.FAILED, "no frame could be written — check the drone link")
         }
         if (!readback.isNullOrEmpty()) {
-            val looksEuropean = isEurope(readback)
+            val code = readback.trim().uppercase()
+            if (!isSupportedRegionCode(code)) {
+                return ApplyVerdict(
+                    ApplyOutcome.SENT,
+                    "unrecognized region code '$code'; region not confirmed"
+                )
+            }
+            val looksEuropean = isEurope(code)
             val matches = if (requested == Region.CE) looksEuropean else !looksEuropean
             return if (matches) {
-                ApplyVerdict(ApplyOutcome.VERIFIED, "region confirmed: $readback")
+                ApplyVerdict(ApplyOutcome.VERIFIED, "region confirmed: $code")
             } else {
-                ApplyVerdict(ApplyOutcome.MISMATCH, "region still reads $readback")
+                ApplyVerdict(ApplyOutcome.MISMATCH, "region still reads $code")
             }
         }
         return when {
@@ -91,17 +113,23 @@ object ApplyPolicy {
             RegionApplier.Path.WLM
         }
 
+
+    private fun isSupportedParsedCode(code: String): Boolean =
+        code.length in 2..8 && code in SUPPORTED_REGION_CODES
     /**
-     * Extracts a region code from a reply payload: the longest run of 2–8
-     * upper-case letters, which is how the radio reports a country/region.
-     * Returns null when the payload carries no such run.
+     * Extracts a supported region code from a reply payload: the longest
+     * 2–8 upper-case-letter run that names a known region. Unsupported letter
+     * runs are ignored rather than guessed at.
      */
     fun parseRegionCode(payload: ByteArray?): String? {
         if (payload == null) return null
         var best = ""
         val run = StringBuilder()
         fun flush() {
-            if (run.length in 2..8 && run.length > best.length) best = run.toString()
+            val candidate = run.toString()
+            if (isSupportedParsedCode(candidate) && candidate.length > best.length) {
+                best = candidate
+            }
             run.setLength(0)
         }
         for (byte in payload) {

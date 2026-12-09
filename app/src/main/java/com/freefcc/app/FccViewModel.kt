@@ -299,21 +299,28 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                     // Fast passive probe only at connect; the full probe runs on
                     // demand (Read Serial, Info) so Connect stays quick.
-                    var serial = transport.probeSerial(1500)
-                    if (serial.isEmpty()) {
-                        serial = prefs.getString("aircraft_serial", "").orEmpty()
-                            .takeIf { it.isNotEmpty() }
-                            ?.also { log("Aircraft serial from previous session: $it") }.orEmpty()
-                    }
+                    val serial = transport.probeSerial(1500)
                     if (serial.isNotEmpty()) {
                         prefs.edit().putString("aircraft_serial", serial).apply()
+                    }
+                    val manualSerial = prefs.getString("manual_aircraft_sn", "").orEmpty()
+                    val cachedSerial = prefs.getString("aircraft_serial", "").orEmpty()
+                    val shownSerial = when {
+                        serial.isNotEmpty() -> serial
+                        manualSerial.isNotEmpty() -> manualSerial
+                        else -> cachedSerial
                     }
                     update {
                         copy(
                             status = "connected",
-                            message = if (serial.isNotEmpty()) "Connected — $serial" else "Connected. Ready to apply FCC.",
+                            message = if (shownSerial.isNotEmpty()) {
+                                "Connected — $shownSerial" +
+                                    if (serial.isEmpty()) " (from previous session/manual entry)" else ""
+                            } else {
+                                "Connected. Ready to apply FCC."
+                            },
                             isConnected = true,
-                            aircraftSerial = serial
+                            aircraftSerial = shownSerial
                         )
                     }
                     if (serial.isNotEmpty()) log("Aircraft serial: $serial")
@@ -911,7 +918,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         // consume the rate-limit window, so the user can retry immediately.
         val lastCheck = prefs.getLong("last_update_check", 0)
         val now = System.currentTimeMillis()
-        if (!force && now - lastCheck < 60 * 60 * 1000 && _state.value.updateChecked && _state.value.updateInfo != null) {
+        if (!force && lastCheck > 0 && now - lastCheck in 0 until 60 * 60 * 1000) {
+            update { copy(isCheckingUpdate = false, updateChecked = true) }
             return
         }
         update { copy(isCheckingUpdate = true) }

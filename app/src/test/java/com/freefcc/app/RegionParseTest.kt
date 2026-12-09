@@ -5,6 +5,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import kotlin.math.pow
 
 /**
  * Covers [ApplyPolicy.parseRegionCode] extraction from reply payloads and
@@ -72,15 +73,19 @@ class RegionParseTest {
     }
 
     @Test
-    fun parseRegionCode_eightLetterRun_isAccepted() {
-        assertEquals("ABCDEFGH", ApplyPolicy.parseRegionCode(ascii("ABCDEFGH")))
+    fun parseRegionCode_unsupportedRun_isNullAndShorterSupportedRunWins() {
+        assertNull(ApplyPolicy.parseRegionCode(ascii("ZZZZ")))
+        assertEquals(
+            "DE",
+            ApplyPolicy.parseRegionCode(ascii("ZZZZ") + 0x00.toByte() + ascii("DE"))
+        )
     }
 
     @Test
     fun parseRegionCode_runLongerThanEight_isDiscarded() {
-        // ASSUMPTION (implementation behaviour): only runs of length 2..8
-        // qualify, so a 9-letter run is dropped entirely rather than
-        // truncated to 8. A shorter valid run elsewhere still wins.
+        // Only runs of length 2..8 qualify, so a 9-letter run is dropped
+        // entirely rather than truncated to 8. A shorter supported run
+        // elsewhere still wins.
         assertNull(ApplyPolicy.parseRegionCode(ascii("ABCDEFGHI")))
         assertEquals(
             "DE",
@@ -90,9 +95,27 @@ class RegionParseTest {
 
     @Test
     fun parseRegionCode_runBrokenByNonLetter_splitsRuns() {
-        // "A" + 0x00 + "USTRALIA" would be 8 letters; here a digit splits
-        // the run, and the longest surviving run is returned.
+        // A digit splits the run, and the longest surviving supported run wins.
         assertEquals("AU", ApplyPolicy.parseRegionCode(ascii("AU1DE")))
+    }
+    @Test
+    fun dimTextColor_meetsMinimumContrastOnDarkBackground() {
+        val background = 0xFF070A14.toInt()
+        val foreground = 0xFF8A94AD.toInt()
+        fun luminance(argb: Int): Double {
+            fun channel(value: Int): Double {
+                val s = value / 255.0
+                return if (s <= 0.03928) s / 12.92 else ((s + 0.055) / 1.055).pow(2.4)
+            }
+            val r = channel((argb shr 16) and 0xFF)
+            val g = channel((argb shr 8) and 0xFF)
+            val b = channel(argb and 0xFF)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        val bg = luminance(background)
+        val fg = luminance(foreground)
+        val ratio = (fg + 0.05) / (bg + 0.05)
+        assertTrue("TextDim contrast $ratio must be at least 4.5:1", ratio >= 4.5)
     }
 
     // ---- region profiles --------------------------------------------------

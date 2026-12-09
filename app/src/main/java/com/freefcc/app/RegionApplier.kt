@@ -103,7 +103,8 @@ class RegionApplier(
                 path = Path.TCP
                 acked = report.count(AckStatus.ACK_OK)
                 rejected = report.count(AckStatus.ACK_ERROR)
-                readback = transport.readRegion()
+                val tcpReadback = transport.readRegion()
+                if (tcpReadback != null) readback = tcpReadback
             }
         }
 
