@@ -196,7 +196,94 @@ class DumlBuilder {
             if (payloadLength <= 0) return ByteArray(0)
             return response.copyOfRange(11, 11 + payloadLength)
         }
+
+        /**
+         * Scans [data] (everything the proxy returned after a write, which may
+         * include unrelated telemetry broadcast on the same socket) for the
+         * response that answers [request], and returns its payload.
+         *
+         * Every 0x55 byte is tried as a frame start; a candidate is accepted
+         * only if [validateResponse] passes (CRCs, sequence, routing, cmd).
+         *
+         * @return the matching response payload, or null if none was found
+         */
+        fun findResponse(request: ByteArray, data: ByteArray): ByteArray? {
+            var i = 0
+            while (i + 13 <= data.size) {
+                if (data[i] == 0x55.toByte()) {
+                    val len = (data[i + 1].toInt() and 0xFF) or ((data[i + 2].toInt() and 0x03) shl 8)
+                    if (len >= 13 && i + len <= data.size) {
+                        val payload = validateResponse(request, data.copyOfRange(i, i + len))
+                        if (payload != null) return payload
+                    }
+                }
+                i++
+            }
+            return null
+        }
+
+        /**
+         * Classifies what came back for one written frame.
+         *
+         * DJI responses carry a result code in the first payload byte
+         * (0x00 = success, anything else = rejected/failed). An empty-payload
+         * response counts as OK with no code.
+         */
+        fun classifyAck(request: ByteArray, written: Boolean, data: ByteArray): AckResult {
+            if (!written) return AckResult(AckStatus.WRITE_FAILED, null, ByteArray(0))
+            if (data.isEmpty()) return AckResult(AckStatus.NO_REPLY, null, ByteArray(0))
+            val payload = findResponse(request, data)
+                ?: return AckResult(AckStatus.UNMATCHED, null, data.copyOf(minOf(data.size, 64)))
+            if (payload.isEmpty()) return AckResult(AckStatus.ACK_OK, null, payload)
+            val ret = payload[0].toInt() and 0xFF
+            return AckResult(if (ret == 0) AckStatus.ACK_OK else AckStatus.ACK_ERROR, ret, payload)
+        }
     }
+}
+
+/** What the proxy returned for one written frame. */
+enum class AckStatus {
+    /** Matching response with result code 0x00 (or no payload). */
+    ACK_OK,
+    /** Matching response with a non-zero result code — the target rejected the command. */
+    ACK_ERROR,
+    /** Bytes came back but none of them is a valid response to this frame. */
+    UNMATCHED,
+    /** Nothing came back within the read window. */
+    NO_REPLY,
+    /** The TCP connect/write itself failed. */
+    WRITE_FAILED
+}
+
+/**
+ * @property retCode  result code (first response payload byte), null if not applicable
+ * @property bytes    the response payload for ACK_OK/ACK_ERROR, or the first
+ *                    raw bytes read for UNMATCHED (so testers can still report them)
+ */
+class AckResult(val status: AckStatus, val retCode: Int?, val bytes: ByteArray)
+
+/** One written frame plus what came back for it. */
+data class FrameAck(
+    val round: Int,
+    val index: Int,
+    val cmdSet: Int,
+    val cmdId: Int,
+    val dst: Int,
+    val status: AckStatus,
+    val retCode: Int?,
+    val bytes: ByteArray
+)
+
+/** Result of [DumlTransport.sendFramesDetailed]. */
+data class SendReport(val allWritesOk: Boolean, val acks: List<FrameAck>) {
+    fun count(status: AckStatus) = acks.count { it.status == status }
+
+    /** One-line summary, e.g. "ACKs: 38 ok, 2 rejected, 0 unmatched, 2 no reply (of 42)". */
+    fun summary(): String =
+        "ACKs: ${count(AckStatus.ACK_OK)} ok, ${count(AckStatus.ACK_ERROR)} rejected, " +
+        "${count(AckStatus.UNMATCHED)} unmatched, ${count(AckStatus.NO_REPLY)} no reply" +
+        (if (count(AckStatus.WRITE_FAILED) > 0) ", ${count(AckStatus.WRITE_FAILED)} write failed" else "") +
+        " (of ${acks.size})"
 }
 
 /**
@@ -255,6 +342,35 @@ class DumlTransport {
         onProgress: (Float) -> Unit = {}
     ): Boolean {
         if (frames.isEmpty()) return false
+        return sendFramesDetailed(
+            frames, rounds, interFrameDelayMs, interRoundDelayMs, readWindowMs, port,
+            waitForAck = false, onProgress = onProgress
+        ).allWritesOk
+    }
+
+    /**
+     * Same as [sendFrames], but keeps what the proxy returned for every frame
+     * and classifies it (see [DumlBuilder.classifyAck]).
+     *
+     * With [waitForAck] = false the timing is identical to [sendFrames] (one
+     * short read per frame), so this can back the normal apply. With
+     * [waitForAck] = true it keeps reading for up to [readWindowMs] until the
+     * matching response arrives — slower, used by the diagnostic.
+     *
+     * Note: a write that succeeds is NOT proof the aircraft applied anything.
+     * The ACK status is the closest signal available here.
+     */
+    fun sendFramesDetailed(
+        frames: List<ByteArray>,
+        rounds: Int = 1,
+        interFrameDelayMs: Long = 150,
+        interRoundDelayMs: Long = 0,
+        readWindowMs: Int = 80,
+        port: Int = PORT,
+        waitForAck: Boolean = false,
+        onProgress: (Float) -> Unit = {}
+    ): SendReport {
+        if (frames.isEmpty()) return SendReport(false, emptyList())
 
         // If port is the default (40009), scan for the actual working port.
         // If port is explicitly set (e.g. 40007 for LED), use it directly.
@@ -264,12 +380,27 @@ class DumlTransport {
         // success if every single write succeeded — a partial send is a failed
         // apply, not a success. Matches sendFramesUnix() (4G) in this file.
         val results = mutableListOf<Boolean>()
+        val acks = mutableListOf<FrameAck>()
         val totalSends = frames.size * rounds
         var sent = 0
 
         for (round in 0 until rounds) {
-            for (frame in frames) {
-                results.add(sendOneFrame(frame, readWindowMs, effectivePort))
+            frames.forEachIndexed { index, frame ->
+                val (written, data) = sendOneFrameCapture(frame, readWindowMs, effectivePort, waitForAck)
+                results.add(written)
+                val ack = DumlBuilder.classifyAck(frame, written, data)
+                acks.add(
+                    FrameAck(
+                        round = round,
+                        index = index,
+                        cmdSet = byteAt(frame, 9),
+                        cmdId = byteAt(frame, 10),
+                        dst = byteAt(frame, 5),
+                        status = ack.status,
+                        retCode = ack.retCode,
+                        bytes = ack.bytes
+                    )
+                )
                 sent++
                 onProgress(sent.toFloat() / totalSends)
                 if (interFrameDelayMs > 0) Thread.sleep(interFrameDelayMs)
@@ -278,7 +409,7 @@ class DumlTransport {
                 Thread.sleep(interRoundDelayMs)
             }
         }
-        return allFramesSucceeded(results)
+        return SendReport(allFramesSucceeded(results), acks)
     }
 
     /**
@@ -617,25 +748,56 @@ class DumlTransport {
 
     /**
      * Sends a single frame via TCP. Used for FCC, CE, LED, device info.
-     * Waits for the ACK so the controller has time to process the frame.
+     * Waits for the ACK so the controller has time to process the frame, and
+     * returns whatever was read so the caller can classify it.
+     *
+     * @param waitForAck false = a single short read (the fast apply path, same
+     *   timing as before); true = keep reading until a matching response shows
+     *   up or [readWindowMs] elapses (diagnostic path).
+     * @return (write succeeded, bytes read back — possibly empty)
      */
-    private fun sendOneFrame(frame: ByteArray, readWindowMs: Int, port: Int = PORT): Boolean {
+    private fun sendOneFrameCapture(
+        frame: ByteArray,
+        readWindowMs: Int,
+        port: Int = PORT,
+        waitForAck: Boolean = false
+    ): Pair<Boolean, ByteArray> {
         var socket: Socket? = null
         try {
             socket = Socket()
             socket.connect(InetSocketAddress(HOST, port), CONNECT_TIMEOUT_MS)
             socket.tcpNoDelay = true
-            // Keep the ACK read timeout tight: the proxy always replies within
-            // tens of milliseconds on a healthy link, and a long timeout only
-            // slows down the apply without making it more reliable.
-            socket.soTimeout = maxOf(readWindowMs.coerceAtMost(120), 20)
+            // Fast path: keep the ACK read timeout tight — the proxy replies
+            // within tens of milliseconds on a healthy link, and a long timeout
+            // only slows down the apply.
+            socket.soTimeout = if (waitForAck) 60 else maxOf(readWindowMs.coerceAtMost(120), 20)
 
             socket.getOutputStream().apply { write(frame); flush() }
 
-            // Wait for the ACK so the controller has time to process, then close.
-            try { socket.getInputStream().read(ackBuffer) } catch (_: IOException) {}
-            return true
-        } catch (_: IOException) { return false }
+            val input = socket.getInputStream()
+            val acc = ByteArrayOutputStream()
+            val buf = ByteArray(2048)
+            if (!waitForAck) {
+                // Wait for the ACK so the controller has time to process, then close.
+                try {
+                    val n = input.read(buf)
+                    if (n > 0) acc.write(buf, 0, n)
+                } catch (_: IOException) {}
+            } else {
+                val deadline = System.currentTimeMillis() + readWindowMs
+                while (System.currentTimeMillis() < deadline && acc.size() < 65536) {
+                    try {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n > 0) {
+                            acc.write(buf, 0, n)
+                            if (DumlBuilder.findResponse(frame, acc.toByteArray()) != null) break
+                        }
+                    } catch (_: IOException) { /* read timeout — keep waiting */ }
+                }
+            }
+            return true to acc.toByteArray()
+        } catch (_: IOException) { return false to ByteArray(0) }
         finally { try { socket?.close() } catch (_: IOException) {} }
     }
 
@@ -708,6 +870,9 @@ class DumlTransport {
         return allSuccess
     }
 
+    private fun byteAt(frame: ByteArray, i: Int): Int =
+        if (i < frame.size) frame[i].toInt() and 0xFF else 0
+
     private fun readBytes(input: java.io.InputStream, count: Int): ByteArray? {
         val out = ByteArray(count)
         var read = 0
@@ -759,7 +924,4 @@ class DumlTransport {
         internal fun allFramesSucceeded(results: List<Boolean>): Boolean =
             results.isNotEmpty() && results.all { it }
     }
-
-    /** Reused read buffer for ACK reads — avoids a per-frame allocation. */
-    private val ackBuffer = ByteArray(2048)
 }

@@ -220,7 +220,27 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                     GlowButton("Connect", Cyan, enabled = !state.isHardwareBusy) { viewModel.connect() }
                 }
                 state.isFccEnabled -> {
-                    BodyText("FCC mode is active.", Green)
+                    BodyText("FCC frames sent.", Green)
+                    if (state.lastAckSummary.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            state.lastAckSummary,
+                            color = TextGray,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Not verified on the aircraft. Use Info → FCC Diagnostic to check what the drone replied.",
+                        color = TextDim,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Spacer(Modifier.height(20.dp))
                     GlowButton("Stop FCC Mode", Red, enabled = !state.isHardwareBusy) { viewModel.disableFcc() }
                     Spacer(Modifier.height(12.dp))
@@ -534,6 +554,85 @@ private fun InfoPage(state: AppState, viewModel: FccViewModel) {
                 BodyText("Connect to the controller first.", TextDim)
             } else {
                 BodyText("Tap the refresh button to query version info.")
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        DiagnosticCard(state, viewModel)
+    }
+}
+
+/**
+ * FCC diagnostic: sends one round of the FCC profile, waits for each ACK,
+ * and shows a per-frame table that users can copy into a GitHub issue.
+ */
+@Composable
+private fun DiagnosticCard(state: AppState, viewModel: FccViewModel) {
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    GlowCard {
+        Text("FCC Diagnostic", color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        BodyText(
+            "Sends the FCC frames once and records what the drone replies to each one. " +
+            "Copy the result into your GitHub issue — it shows which commands your firmware accepts or rejects."
+        )
+        Spacer(Modifier.height(16.dp))
+
+        when {
+            !state.isConnected -> BodyText("Connect to the controller first.", TextDim)
+            state.isRunningDiagnostic -> Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(strokeWidth = 2.dp, color = Cyan, modifier = Modifier.size(22.dp))
+                Spacer(Modifier.width(12.dp))
+                BodyText("Running diagnostic...")
+            }
+            else -> GlowButton(
+                "Run FCC Diagnostic", Cyan, filled = false,
+                enabled = !state.isHardwareBusy
+            ) { viewModel.runFccDiagnostic() }
+        }
+
+        if (state.isKeepaliveRunning && !state.isRunningDiagnostic) {
+            Spacer(Modifier.height(8.dp))
+            BodyText("Tip: stop the keepalive first so it does not interleave with the diagnostic.", Amber)
+        }
+
+        if (state.diagnosticReport.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    state.diagnosticReport,
+                    color = TextGray,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 14.sp,
+                    softWrap = false
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            GlowButton("Copy Report", Green, filled = false) {
+                clipboard.setText(androidx.compose.ui.text.AnnotatedString(state.diagnosticReport))
+                android.widget.Toast.makeText(context, "Report copied", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            Spacer(Modifier.height(12.dp))
+            GlowButton("Share Report", Cyan, filled = false) {
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "FreeFCC FCC diagnostic")
+                    putExtra(Intent.EXTRA_TEXT, state.diagnosticReport)
+                }
+                try {
+                    context.startActivity(Intent.createChooser(send, "Share diagnostic"))
+                } catch (_: Exception) {
+                    android.widget.Toast.makeText(context, "No app to share with — use Copy instead", android.widget.Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -1086,7 +1185,7 @@ private fun ModeBadge(state: AppState) {
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                if (active) "High-power region active" else "Default region",
+                if (active) "Frames sent — not verified on aircraft" else "Default region",
                 color = if (active) Green.copy(0.7f) else TextGray,
                 fontSize = 12.sp
             )
