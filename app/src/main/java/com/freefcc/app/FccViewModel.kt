@@ -65,7 +65,9 @@ data class AppState(
     val appliedVia: String = "",
     val deepFallback: Boolean = true,
     // 4G: last link-mode reading from the radio
-    val fourGLinkMode: String = ""
+    val fourGLinkMode: String = "",
+    val aircraftFirmware: String = "",
+    val aircraftModelHint: String = ""
 )
 
 /**
@@ -410,12 +412,37 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         val quickName = if (requested == Region.CE) "ce_restore.json" else "fcc.json"
         val applier = RegionApplier(transport, _state.value.controllerModel)
         val quick = Profiles.load(app, quickName)
+        val aircraftHint = currentAircraftHint()
+        val aircraftFirmware = queryFirmware(dst = 3) ?: _state.value.aircraftFirmware
+        if (aircraftFirmware.isNotEmpty()) {
+            update {
+                copy(
+                    aircraftFirmware = aircraftFirmware,
+                    aircraftModelHint = aircraftHint
+                )
+            }
+        }
+        if (FirmwarePolicy.isNewerCommandExchange(aircraftHint, aircraftFirmware)) {
+            log(FirmwarePolicy.newerFirmwareMessage(aircraftHint, aircraftFirmware))
+        }
 
         log("Writing region: ${quick.frames.size} frames × ${quick.rounds} rounds (${quickName})")
         val quickResult = applier.apply(quick, requested) { progress -> update { copy(busyProgress = progress * if (allowDeep) 0.6f else 1f) } }
         logApplyStep("short switch", quickResult)
 
-        if (quickResult.verdict.outcome == ApplyOutcome.VERIFIED || !allowDeep || requested == Region.CE) {
+        val shouldDeepFallback = FirmwarePolicy.shouldRetryAlternateTransport(
+            aircraftText = aircraftHint,
+            firmwareText = aircraftFirmware,
+            firstWritesOk = quickResult.writesOk,
+            firstReadback = quickResult.readback,
+            firstAcked = quickResult.acked
+        )
+        if (
+            quickResult.verdict.outcome == ApplyOutcome.VERIFIED ||
+            !allowDeep ||
+            requested == Region.CE ||
+            !shouldDeepFallback
+        ) {
             return ApplyProgress(quickResult, deep = null)
         }
 
@@ -457,12 +484,27 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 append(progress.deep.verdict.detail)
             }
         }
-        val message = when (outcome) {
+        val baseMessage = when (outcome) {
             ApplyOutcome.VERIFIED -> if (restored) "CE region restored — $summary" else summary
             ApplyOutcome.SENT -> "Region switch sent, not confirmed — $summary"
             ApplyOutcome.MISMATCH -> "Region not changed — $summary"
             ApplyOutcome.FAILED -> "Region switch failed — $summary"
         }
+        val newerNote = if (
+            outcome != ApplyOutcome.VERIFIED &&
+            FirmwarePolicy.isNewerCommandExchange(
+                _state.value.aircraftModelHint,
+                _state.value.aircraftFirmware
+            )
+        ) {
+            " " + FirmwarePolicy.newerFirmwareMessage(
+                _state.value.aircraftModelHint,
+                _state.value.aircraftFirmware
+            )
+        } else {
+            ""
+        }
+        val message = baseMessage + newerNote
         update {
             copy(
                 status = if (restored || outcome == ApplyOutcome.FAILED) "connected" else "fcc_enabled",
@@ -784,8 +826,11 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     log("Device info: no response")
                     return@runOnIO
                 }
-
                 val info = formatVersionResponse(response)
+                val firmware = firmwareVersionFrom(response)
+                if (firmware != null) {
+                    update { copy(aircraftFirmware = firmware) }
+                }
                 update { copy(isQueryingInfo = false, deviceInfo = info) }
                 log("Device info received: ${response.size} bytes")
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -834,7 +879,34 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     label to if (payload == null || payload.isEmpty()) "no response"
                     else formatVersionResponse(payload).replace("\n\n", "\n").replace("\n", " | ")
                 }
-
+                val aircraftFirmwareFromDiagnostic = versions.firstOrNull { it.first == "Aircraft FC" }
+                    ?.second
+                    ?.substringAfter("Firmware: ", "")
+                    ?.substringBefore(" |")
+                    ?.trim()
+                    .orEmpty()
+                val aircraftHintForDiagnostic = currentAircraftHint()
+                if (aircraftFirmwareFromDiagnostic.isNotEmpty()) {
+                    update {
+                        copy(
+                            aircraftFirmware = aircraftFirmwareFromDiagnostic,
+                            aircraftModelHint = aircraftHintForDiagnostic
+                        )
+                    }
+                }
+                val newerExchangeNote = if (
+                    FirmwarePolicy.isNewerCommandExchange(
+                        aircraftHintForDiagnostic,
+                        aircraftFirmwareFromDiagnostic
+                    )
+                ) {
+                    FirmwarePolicy.newerFirmwareMessage(
+                        aircraftHintForDiagnostic,
+                        aircraftFirmwareFromDiagnostic
+                    )
+                } else {
+                    ""
+                }
                 val regionBefore = transport.readRegion()?.let { "Region before: $it" } ?: "Region before: no response"
                 val linkMode = ApplyPolicy.describeLinkMode(WlmProbe.read())
 
@@ -862,7 +934,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                         } else {
                             regionBefore.substringAfter(": ") + " → " + regionAfter.substringAfter(": ")
                         },
-                        "4G link mode" to linkMode
+                        "4G link mode" to linkMode,
+                        "Newer command exchange" to newerExchangeNote.ifEmpty { "not detected" }
                     ),
                     report = report
                 )
@@ -1223,6 +1296,30 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         val patch = (version shr 8) and 0xFF
         val build = version and 0xFF
         return "$major.$minor.$patch.$build"
+    }
+
+    /** Extracts the normalized firmware version from a VersionInquiry payload. */
+    private fun firmwareVersionFrom(payload: ByteArray): String? =
+        if (payload.size >= 26) formatVersion(readUInt32LE(payload, 22)) else null
+
+    /** Queries one destination and returns its normalized firmware, if answered. */
+    private fun queryFirmware(dst: Int, readWindowMs: Int = 500): String? {
+        val frame = try {
+            DumlBuilder().buildFrame(
+                DumlFrame(sender = 130, cmdType = 32, cmdSet = 0, cmdId = 1, dst = dst, payload = ByteArray(0))
+            )
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        val payload = transport.sendAndReceive(frame, readWindowMs) ?: return null
+        return firmwareVersionFrom(payload)
+    }
+
+    /** Best-effort aircraft model hint from the cached/probed serial or firmware text. */
+    private fun currentAircraftHint(): String {
+        val serial = _state.value.aircraftSerial
+        val modelCode = Regex("[Ww][AaMm][0-9]{3}").find(serial)?.value
+        return listOfNotNull(modelCode, serial).joinToString(" ")
     }
 
     /** Atomically updates the state via a copy() block. */
