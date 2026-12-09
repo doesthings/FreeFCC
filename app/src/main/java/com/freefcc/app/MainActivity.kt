@@ -175,8 +175,8 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
 
         // Update-available banner — shows on the FCC page so the user
         // doesn't have to manually check the Update tab.
-        if (state.updateAvailable && state.updateInfo != null && !state.isCheckingUpdate) {
-            Spacer(Modifier.height(16.dp))
+        val availableUpdate = state.updateInfo
+        if (state.updateAvailable && availableUpdate != null && !state.isCheckingUpdate) {
             GlowCard {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -185,7 +185,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "Update available — v${state.updateInfo!!.version}",
+                            "Update available — v${availableUpdate.version}",
                             color = Green, fontSize = 14.sp, fontWeight = FontWeight.SemiBold
                         )
                         Spacer(Modifier.height(2.dp))

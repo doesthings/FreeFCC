@@ -42,7 +42,7 @@
         <!-- exported=true is required for BOOT_COMPLETED delivery (system broadcasts
              bypass manifest exported rules pre-API 31 in any case). The receiver
              itself ignores any action other than BOOT_COMPLETED and only acts when
-             the user's auto-FCC preference is enabled. Do not add a signature
+             the persistent keepalive flag is set. Do not add a signature
              permission here — it would break boot delivery. -->
         <receiver
             android:name=".BootReceiver"

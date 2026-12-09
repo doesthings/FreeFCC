@@ -5,11 +5,11 @@ package com.freefcc.app
  * November 2026 transitions, and for deciding whether an FCC attempt should
  * keep trying other local paths.
  *
- * This is deliberately conservative: it only recognizes complete
- * `major.minor.patch.build` replies. A malformed or missing version never
- * blocks an apply and never claims that newer firmware is supported.
- * Unknown versions also do not block anything; they merely avoid the
- * extra retry reserved for the verified breaking transition.
+ * This is deliberately conservative: it recognizes three- and
+ * four-component versions. A malformed or missing version never blocks an
+ * apply and never claims that newer firmware is supported. Unknown versions
+ * also do not block anything; they merely avoid the extra retry reserved
+ * for the verified breaking transition.
  */
 object FirmwarePolicy {
 
