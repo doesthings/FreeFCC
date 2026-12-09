@@ -45,6 +45,7 @@ class FccKeepaliveService : Service() {
         private const val PREFS_NAME = "freefcc"
         private const val PREF_KEEPALIVE = "keepalive_running"
         private const val WAKE_TAG = "FreeFCC:keepalive"
+        private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
         fun start(context: Context) {
             setFlag(context, true)
             val intent = Intent(context, FccKeepaliveService::class.java).apply { action = ACTION_START }
@@ -62,7 +63,13 @@ class FccKeepaliveService : Service() {
         fun stop(context: Context) {
             setFlag(context, false)
             val intent = Intent(context, FccKeepaliveService::class.java).apply { action = ACTION_STOP }
-            context.startService(intent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
         }
 
         /** Returns whether the service should be running, based on the persistent flag. */
@@ -133,7 +140,7 @@ class FccKeepaliveService : Service() {
         val pm = getSystemService(PowerManager::class.java) ?: return
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_TAG).apply {
             setReferenceCounted(false)
-            acquire()
+            acquire(WAKE_LOCK_TIMEOUT_MS)
         }
     }
 
@@ -147,7 +154,7 @@ class FccKeepaliveService : Service() {
                 // Skip when nothing is listening: a link that is down produces
                 // no useful writes, only failed connects.
                 if (!transport.isReachable() && !isWlmReachable()) continue
-                if (!HardwareLock.tryBeginWithin(500, silent = true)) continue
+                val lockToken = HardwareLock.tryBeginWithinToken(500, silent = true) ?: continue
                 try {
                     applier.apply(
                         Profiles.Profile(
@@ -170,7 +177,7 @@ class FccKeepaliveService : Service() {
                     // A failed tick is retried on the next one; logging every
                     // 2 s would flood the activity log instead of helping.
                 } finally {
-                    HardwareLock.end()
+                    HardwareLock.end(lockToken)
                 }
             }
         }
@@ -211,7 +218,12 @@ class FccKeepaliveService : Service() {
             this, 0, openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val builder = Notification.Builder(this, CHANNEL_ID)
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
         return builder
             .setContentTitle("FreeFCC")
             .setContentText("Keeping the FCC region applied")

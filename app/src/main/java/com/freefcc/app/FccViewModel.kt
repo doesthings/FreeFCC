@@ -1061,17 +1061,23 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 // The RC2's package installer may not handle content:// URIs
                 // from app-private cacheDir (a known Android issue). Copying
                 // to the app-specific external directory is more reliable.
-                val extDir = java.io.File(app.getExternalFilesDir(null), "updates").apply { mkdirs() }
-                val extFile = java.io.File(extDir, "freefcc_update.apk")
-                try {
-                    file.copyTo(extFile, overwrite = true)
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                    log("Could not copy APK to external storage: ${e.message}")
-                    // Fall back to the cache file
+                val externalDir = app.getExternalFilesDir(null)
+                val extFile = externalDir?.let { java.io.File(it, "updates/freefcc_update.apk") }
+                val installFile = if (extFile != null) {
+                    try {
+                        extFile.parentFile?.mkdirs()
+                        file.copyTo(extFile, overwrite = true)
+                        extFile
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        log("Could not copy APK to external storage: ${e.message}")
+                        file
+                    }
+                } else {
+                    log("External files directory unavailable — using the downloaded cache file.")
+                    file
                 }
-                val installFile = if (extFile.exists()) extFile else file
 
                 val uri = androidx.core.content.FileProvider.getUriForFile(
                     app, "${app.packageName}.fileprovider", installFile

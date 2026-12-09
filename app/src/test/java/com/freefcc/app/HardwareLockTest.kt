@@ -53,4 +53,27 @@ class HardwareLockTest {
             if (reacquired) HardwareLock.end()
         }
     }
+
+    @Test
+    fun tokenlessEndCannotReleaseAnotherHoldersSilentLock() {
+        val token = HardwareLock.tryBeginToken(silent = true)
+        try {
+            org.junit.Assert.assertNotNull(token)
+            org.junit.Assert.assertFalse(HardwareLock.busy.value)
+
+            // A stray tokenless end (for example from a mis-timed UI finally)
+            // must not unlock the background holder or raise/lower busy.
+            HardwareLock.end()
+            org.junit.Assert.assertFalse("silent holder must not raise busy", HardwareLock.busy.value)
+
+            val competitor = Thread {
+                org.junit.Assert.assertNull(HardwareLock.tryBeginToken(silent = true))
+            }
+            competitor.start()
+            competitor.join(5000)
+        } finally {
+            if (token != null) HardwareLock.end(token)
+        }
+        org.junit.Assert.assertFalse(HardwareLock.busy.value)
+    }
 }
