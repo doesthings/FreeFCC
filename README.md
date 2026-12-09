@@ -261,15 +261,11 @@ Profiles are JSON files in `app/src/main/assets/profiles/`. Each frame looks lik
 
 You can open these files in any text editor, read every byte that gets sent, and modify them if you want.
 
-### How the Frames Were Obtained
+### Protocol Notes
 
-The DUML proxy on DJI controllers listens on `127.0.0.1:40009` and accepts plain unencrypted TCP connections. The command frames were identified by capturing loopback traffic on the controller while the radio was active, then extracting the `0x55`-prefixed DUML packets from the capture:
+The controller's local DUML proxy listens on `127.0.0.1:40009`. DUML frames are plaintext on the local connection and use the `0x55`-prefixed packet format documented by the [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) project (GPL-3.0), including its command-set and device-type references.
 
-```bash
-tcpdump -i lo -w /sdcard/capture.pcap port 40009
-```
-
-The frames are plaintext on the local socket with no encryption. Once captured, the payloads were decoded using the publicly documented command set and device type enums from the [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) project (GPL-3.0). This project's `DumlBuilder` class implements the same CRC-8 (polynomial 0x8C reflected, init 0x77) and CRC-16 (polynomial 0x8408 reflected of 0x1021, init 0x3692) as the reference implementation to build valid frames from the decoded command definitions. The wire layout is: `[0]=0x55 magic, [1-2]=length, [3]=CRC-8, [4]=sender, [5]=cmdType, [6-7]=seq, [8]=dst, [9]=cmdSet, [10]=cmdId, [11..N]=payload, [N+1..N+2]=CRC-16`.
+FreeFCC's `DumlBuilder` implements the documented CRC-8 (polynomial 0x8C reflected, init 0x77) and CRC-16 (polynomial 0x8408 reflected of 0x1021, init 0x3692) needed to build valid frames from the JSON profiles. The wire layout is: `[0]=0x55 magic, [1-2]=length, [3]=CRC-8, [4]=sender, [5]=receiver, [6-7]=sequence, [8]=command type, [9]=command set, [10]=command ID, [11..N]=payload, [N+1..N+2]=CRC-16`.
 
 ## Project Structure
 
@@ -279,7 +275,6 @@ app/src/main/
     fcc.json          5 frames, short FCC region switch
     fcc_deep.json     21 frames, full FCC frame set (fallback)
     ce_restore.json    5 frames, CE region restore
-    fcc_keepalive.json 4 frames, keepalive profile asset
     4g.json           128 frames generated at runtime, 4G activation/deactivation
     device_info.json   1 frame, version inquiry
     led_on.json        1 frame, LED on (port 40007)

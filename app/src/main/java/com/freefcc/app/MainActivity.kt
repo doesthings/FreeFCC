@@ -222,8 +222,8 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                 state.isFccEnabled -> {
                     when (state.fccOutcome) {
                         "verified" -> BodyText(
-                            "FCC region verified on the aircraft" +
-                                if (state.regionReadback.isNotEmpty()) " (region ${state.regionReadback})" else "" +
+                            ("FCC region verified on the aircraft" +
+                                if (state.regionReadback.isNotEmpty()) " (region ${state.regionReadback})" else "") +
                                 if (state.appliedVia.isNotEmpty()) " — via ${state.appliedVia}" else "",
                             Green
                         )

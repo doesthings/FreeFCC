@@ -289,8 +289,7 @@ data class SendReport(val allWritesOk: Boolean, val acks: List<FrameAck>) {
 /**
  * Sends DUML frames to the controller's local TCP proxy at 127.0.0.1:40009.
  *
- * The proxy expects one frame per TCP connection: open, write, read ACK, close.
- * This matches the original DJI app behaviour exactly.
+ * One frame is sent per TCP connection: open, write, read the reply, close.
  */
 class DumlTransport {
 

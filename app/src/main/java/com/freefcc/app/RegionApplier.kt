@@ -85,7 +85,28 @@ class RegionApplier(
             }
         }
 
-        val readback = if (verify && writesOk) transport.readRegion() else null
+        var readback = if (verify && writesOk) transport.readRegion() else null
+
+        // A datagram write succeeding proves only that the local endpoint
+        // accepted the bytes. If the preferred wireless-link path cannot be
+        // read back, retry once over the DUML proxy before reporting SENT.
+        if (path == Path.WLM && verify && writesOk && readback == null) {
+            val report = transport.sendFramesDetailed(
+                frames = profile.frames,
+                rounds = profile.rounds,
+                interFrameDelayMs = profile.interFrameDelay,
+                interRoundDelayMs = profile.interRoundDelay,
+                readWindowMs = profile.readWindowMs,
+                port = profile.port
+            )
+            if (report.allWritesOk) {
+                path = Path.TCP
+                acked = report.count(AckStatus.ACK_OK)
+                rejected = report.count(AckStatus.ACK_ERROR)
+                readback = transport.readRegion()
+            }
+        }
+
         val verdict = ApplyPolicy.decide(
             requested = requested,
             writesOk = writesOk,

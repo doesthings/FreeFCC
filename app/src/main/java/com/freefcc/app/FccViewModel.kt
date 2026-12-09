@@ -381,7 +381,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         runOnIO {
             try {
                 val result = applyRegion(Region.CE, allowDeep = false)
-                publishApplyResult(result)
+                publishApplyResult(result, restored = true)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -439,7 +439,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /** Publishes the final state for a region switch. */
-    private fun publishApplyResult(progress: ApplyProgress) {
+    private fun publishApplyResult(progress: ApplyProgress, restored: Boolean = false) {
         val effective = progress.effective
         val outcome = effective.verdict.outcome
         val path = if (effective.path == RegionApplier.Path.WLM) "wireless-link" else "DUML proxy"
@@ -451,16 +451,16 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             }
         }
         val message = when (outcome) {
-            ApplyOutcome.VERIFIED -> summary
+            ApplyOutcome.VERIFIED -> if (restored) "CE region restored — $summary" else summary
             ApplyOutcome.SENT -> "Region switch sent, not confirmed — $summary"
             ApplyOutcome.MISMATCH -> "Region not changed — $summary"
             ApplyOutcome.FAILED -> "Region switch failed — $summary"
         }
         update {
             copy(
-                status = if (outcome == ApplyOutcome.FAILED) "connected" else "fcc_enabled",
+                status = if (restored || outcome == ApplyOutcome.FAILED) "connected" else "fcc_enabled",
                 message = message,
-                isFccEnabled = outcome != ApplyOutcome.FAILED,
+                isFccEnabled = !restored && outcome != ApplyOutcome.FAILED,
                 isBusy = false,
                 busyProgress = 1f,
                 isConnected = true,
