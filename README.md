@@ -216,7 +216,7 @@ The switch is carried by the RADIO region command, `06:72` (command set 6, comma
 
 After writing, the app reads the region back (`07:19`). The DUML proxy interleaves telemetry with replies, so the app scans everything it receives for the frame that really answers the query (CRC, sequence, routing and command all have to match):
 
-- **Verified**: the radio reports the FCC region.
+- **Verified**: the radio reports an FCC-style region (AU, NZ, US or CA). A readback from another regulatory region (KR, JP, CN, RU, …) is reported as **sent, not confirmed** instead of being treated as FCC.
 - **Sent**: every frame was written, but the radio did not answer the query (common). This is the normal success result.
 - **Mismatch**: the radio still reports a CE region. Re-apply, and keep the keepalive on.
 - **Failed**: the controller could not be reached at all.

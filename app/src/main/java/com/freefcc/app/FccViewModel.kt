@@ -82,7 +82,7 @@ data class AppState(
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val APP_VERSION = "1.6.2"
+        const val APP_VERSION = "1.6.3"
 
         /**
          * How long a user action waits for a background keepalive write to

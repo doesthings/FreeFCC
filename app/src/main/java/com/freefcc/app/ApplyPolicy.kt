@@ -36,17 +36,27 @@ data class ApplyVerdict(val outcome: ApplyOutcome, val detail: String)
  *
  * Pure: every input is data the transport already produced, so the whole
  * decision is unit-testable without hardware. The rule that matters is that
- * [ApplyOutcome.VERIFIED] needs a readback — a successful socket write or an
- * acknowledged frame is [ApplyOutcome.SENT], never "active".
+ * [ApplyOutcome.VERIFIED] needs a readback that matches the requested
+ * descriptor — a successful socket write, an acknowledged frame, or a
+ * readback from an unrelated regulatory region is [ApplyOutcome.SENT],
+ * never "active".
  */
 object ApplyPolicy {
 
     /** Country codes that describe the CE regulatory region. */
     private val CE_REGION_CODES = setOf(
         "DE", "CE", "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "ES", "FI",
-        "FR", "GR", "HU", "IE", "IS", "IT", "LI", "LT", "LU", "LV", "MT", "NL",
-        "NO", "PL", "PT", "RO", "SE", "SI", "SK", "CH"
+        "FR", "GB", "UK", "GR", "HU", "IE", "IS", "IT", "LI", "LT", "LU", "LV",
+        "MT", "NL", "NO", "PL", "PT", "RO", "SE", "SI", "SK", "CH"
     )
+
+    /**
+     * Country codes that describe an FCC-style region. The FCC profile writes
+     * the AU descriptor; US/CA/NZ use the same power framework. A readback of
+     * any other non-European code (JP, CN, KR, RU, …) is its own regulatory
+     * region and is NOT evidence that FCC mode was applied.
+     */
+    private val FCC_REGION_CODES = setOf("AU", "NZ", "US", "USA", "CA")
 
     /**
      * Region codes this app can interpret. A reply outside this set must not
@@ -89,11 +99,20 @@ object ApplyPolicy {
                 )
             }
             val looksEuropean = isEurope(code)
-            val matches = if (requested == Region.CE) looksEuropean else !looksEuropean
-            return if (matches) {
-                ApplyVerdict(ApplyOutcome.VERIFIED, "region confirmed: $code")
-            } else {
-                ApplyVerdict(ApplyOutcome.MISMATCH, "region still reads $code")
+            val looksFcc = isFccRegion(code)
+            val matches = when (requested) {
+                Region.CE -> looksEuropean
+                Region.FCC -> looksFcc
+            }
+            return when {
+                matches -> ApplyVerdict(ApplyOutcome.VERIFIED, "region confirmed: $code")
+                // A recognised code from another regulatory region (KR, JP,
+                // CN, …) is not evidence for either requested descriptor.
+                !looksEuropean && !looksFcc -> ApplyVerdict(
+                    ApplyOutcome.SENT,
+                    "region reads $code; that is neither CE nor FCC — not confirmed"
+                )
+                else -> ApplyVerdict(ApplyOutcome.MISMATCH, "region still reads $code")
             }
         }
         return when {
@@ -105,6 +124,10 @@ object ApplyPolicy {
 
     fun isEurope(regionCode: String): Boolean =
         regionCode.trim().uppercase() in CE_REGION_CODES
+
+    /** True only for country codes that use an FCC-style power framework. */
+    fun isFccRegion(regionCode: String): Boolean =
+        regionCode.trim().uppercase() in FCC_REGION_CODES
 
     private fun isSupportedParsedCode(code: String): Boolean =
         code.length in 2..8 && code in SUPPORTED_REGION_CODES

@@ -49,16 +49,24 @@ class ApplyPolicyTest {
     }
 
     @Test
-    fun decide_fccRequested_otherNonEuropeanReadback_isVerified() {
-        // VERIFIED for FCC only needs a non-European descriptor, not exactly "AU".
-        assertEquals(
-            ApplyOutcome.VERIFIED,
-            ApplyPolicy.decide(Region.FCC, true, 5, 0, "USA").outcome
-        )
-        assertEquals(
-            ApplyOutcome.VERIFIED,
-            ApplyPolicy.decide(Region.FCC, true, 5, 0, "JP").outcome
-        )
+    fun decide_fccRequested_fccStyleReadback_isVerified() {
+        for (code in listOf("AU", "NZ", "US", "USA", "CA")) {
+            assertEquals(
+                "FCC readback '$code' should verify",
+                ApplyOutcome.VERIFIED,
+                ApplyPolicy.decide(Region.FCC, true, 5, 0, code).outcome
+            )
+        }
+    }
+
+    @Test
+    fun decide_fccRequested_otherRegulatoryRegion_isSentNotVerified() {
+        // JP/KR/CN/RU have their own power limits. They are not FCC evidence.
+        for (code in listOf("JP", "KR", "CN", "RU", "IL", "IN")) {
+            val verdict = ApplyPolicy.decide(Region.FCC, true, 5, 0, code)
+            assertEquals("$code must not verify as FCC", ApplyOutcome.SENT, verdict.outcome)
+            assertTrue("$code detail must say not confirmed", verdict.detail.contains("not confirmed"))
+        }
     }
 
     @Test
@@ -80,6 +88,13 @@ class ApplyPolicyTest {
     fun decide_ceRequested_nonEuropeanReadback_isMismatch() {
         val verdict = ApplyPolicy.decide(Region.CE, writesOk = true, acked = 5, rejected = 0, readback = "AU")
         assertEquals(ApplyOutcome.MISMATCH, verdict.outcome)
+    }
+
+    @Test
+    fun decide_ceRequested_otherRegulatoryRegion_isSentNotVerified() {
+        val verdict = ApplyPolicy.decide(Region.CE, true, 5, 0, "JP")
+        assertEquals(ApplyOutcome.SENT, verdict.outcome)
+        assertTrue(verdict.detail.contains("not confirmed"))
     }
 
     // ---- decide: SENT -----------------------------------------------------
@@ -140,8 +155,22 @@ class ApplyPolicyTest {
 
     @Test
     fun isEurope_europeanCodes_areTrue() {
-        for (code in listOf("DE", "CE", "FR", "IT", "ES")) {
+        for (code in listOf("DE", "CE", "FR", "IT", "ES", "GB")) {
             assertTrue("$code should be European", ApplyPolicy.isEurope(code))
+        }
+    }
+
+    @Test
+    fun isFccRegion_fccStyleCodes_areTrue() {
+        for (code in listOf("AU", "NZ", "US", "USA", "CA")) {
+            assertTrue("$code should be FCC-style", ApplyPolicy.isFccRegion(code))
+        }
+    }
+
+    @Test
+    fun isFccRegion_otherRegions_areFalse() {
+        for (code in listOf("DE", "GB", "KR", "JP", "CN", "RU", "ZZ", "")) {
+            assertFalse("$code must not be FCC-style", ApplyPolicy.isFccRegion(code))
         }
     }
 
