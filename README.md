@@ -221,7 +221,7 @@ After writing, the app reads the region back (`07:19`). The DUML proxy interleav
 - **Mismatch**: the radio still reports a CE region. Re-apply, and keep the keepalive on.
 - **Failed**: the controller could not be reached at all.
 
-The keepalive re-sends the four radio hold frames (`fcc_keepalive.json`) every 2 seconds, unconditionally, exactly like v1.5.x: AUTOTEST enter service mode, RADIO set FCC, RADIO commit, AUTOTEST exit. It never sends stick values or flight-controller parameters. DJI Fly can reset the region without notifying the app, so the hold runs on a fixed 2 s cadence rather than being gated on a readback.
+The keepalive re-sends the four radio hold frames (`fcc_keepalive.json`) every 2 seconds, unconditionally, exactly like v1.5.x: AUTOTEST enter service mode, RADIO set FCC, RADIO commit, AUTOTEST exit. It never sends stick values or flight-controller parameters. DJI Fly can reset the region without notifying the app, so the hold runs on a fixed 2 s cadence rather than being gated on a readback. A successful manual switch starts the keepalive automatically; the switch on the FCC page stops it.
 
 CE restore (`ce_restore.json`) sends the RADIO reset-to-default frame (`06:72`, payload `…0100`) that the v1.5.x releases used. It returns the radio to its factory-flashed region: CE on CE units, FCC on factory-FCC units. If DJI Fly still shows FCC after a restore and a restart, the aircraft was factory-configured for FCC.
 
