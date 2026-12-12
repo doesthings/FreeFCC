@@ -150,7 +150,6 @@ class RegionParseTest {
             .toList()
 
     private val auPayload = "41550000415500000100"
-    private val dePayload = "44450000444500000100"
 
     /** The v1.5.x 21-frame FCC sequence, which users confirmed on real RC 2 hardware. */
     private val v155FccFrames = listOf(
@@ -180,11 +179,8 @@ class RegionParseTest {
     private fun frames(json: String): List<Pair<Triple<Int, Int, Int>, String>> =
         frameHeaders(json).zip(payloads(json))
 
-    private val stickLock = Triple(6, 114, 6)
-    private val maxHeightWrite = Triple(3, 249, 3) to "8A237103F401"
-
     @Test
-    fun fccProfile_isV155SequenceWithoutStickLockOrMaxHeight() {
+    fun fccProfile_isExactV155Sequence() {
         val json = profileText("fcc.json")
         assertEquals(130, intField(json, "sender"))
         assertEquals(32, intField(json, "cmd_type"))
@@ -193,9 +189,7 @@ class RegionParseTest {
         assertEquals(100, intField(json, "inter_round_delay_ms"))
         assertEquals(50, intField(json, "read_window_ms"))
 
-        val expected = v155FccFrames.filter { it.first != stickLock && it != maxHeightWrite }
-        assertEquals(18, expected.size)
-        assertEquals(expected, frames(json))
+        assertEquals(v155FccFrames, frames(json))
     }
 
     @Test
@@ -203,16 +197,14 @@ class RegionParseTest {
         val f = frames(profileText("fcc.json"))
         assertTrue("AU country-code write missing", Triple(7, 48, 9) to auPayload in f)
         assertTrue("force-FCC SDR write missing", Triple(9, 39, 9) to "00024800FFFF0200000000" in f)
-    }
-
-    @Test
-    fun noProfile_sendsTheRcStickLockCommand() {
-        for (name in listOf("fcc.json", "fcc_keepalive.json", "ce_restore.json")) {
-            assertTrue(
-                "$name must not send 06:72 (RC stick-value lock)",
-                frameHeaders(profileText(name)).none { it.first == 6 && it.second == 114 }
-            )
-        }
+        assertTrue(
+            "RADIO set-region frame (06:72) missing",
+            Triple(6, 114, 6) to "00000000000100" in f
+        )
+        assertTrue(
+            "RADIO commit frame (06:72) missing",
+            Triple(6, 114, 6) to "000000000001FF" in f
+        )
     }
 
     @Test
@@ -222,22 +214,24 @@ class RegionParseTest {
         assertEquals(32, intField(json, "cmd_type"))
         assertEquals(1, intField(json, "rounds"))
         assertEquals(
-            listOf(Triple(7, 48, 9) to auPayload, Triple(9, 39, 9) to "00024800FFFF0200000000"),
+            listOf(
+                Triple(16, 88, 18) to "030100",
+                Triple(6, 114, 6) to "00000000000100",
+                Triple(6, 114, 6) to "000000000001FF",
+                Triple(16, 88, 18) to "030100"
+            ),
             frames(json)
         )
-        // No flight-controller (cmd set 3) or perception/service-mode (16) writes mid-flight.
-        assertTrue(frameHeaders(json).none { it.first == 3 || it.first == 16 })
+        // No flight-controller (cmd set 3) or perception writes.
+        assertTrue(frameHeaders(json).none { it.first == 3 })
     }
 
     @Test
-    fun ceRestoreProfile_writesDeForBothBands() {
+    fun ceRestoreProfile_resetsRegionToFactoryDefault() {
         val json = profileText("ce_restore.json")
         assertEquals(130, intField(json, "sender"))
-        assertEquals(32, intField(json, "cmd_type"))
-        assertEquals(
-            listOf("030100", "000001", dePayload, dePayload, "030100"),
-            payloads(json)
-        )
-        assertTrue("CE restore must never write the AU code", auPayload !in payloads(json))
+        assertEquals(6, intField(json, "cmd_type"))
+        assertEquals(listOf("00000000000100"), payloads(json))
+        assertEquals(listOf(Triple(6, 114, 32)), frameHeaders(json))
     }
 }

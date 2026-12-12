@@ -35,7 +35,7 @@ A free and open-source Android app that switches the radio region on DJI smart c
 | **LED Control** | Turn aircraft arm LEDs on or off (requires DJI Fly running with aircraft connected) |
 | **Device Info + FCC Diagnostic** | Queries the controller for hardware and firmware version; the Info tab also has a diagnostic that produces a copyable per-frame report for bug reports |
 | **Auto-FCC** | Toggle to automatically connect and apply FCC every time the app opens |
-| **Keepalive** | Checks the region every 5 seconds and re-applies FCC if DJI Fly or a reconnect resets it to CE. Sends no RC or flight-controller commands |
+| **Keepalive** | Re-sends the radio hold frames every 2 seconds, the interval that keeps DJI Fly from resetting the region to CE. Contains no RC or flight-controller commands |
 | **Auto-Updater** | Checks GitHub for new releases and lets you download/install from the app |
 | **Offline** | Everything runs locally. No internet, no server, no tracking (except update check) |
 | **Open Profiles** | Command frames are plain JSON files you can inspect and edit |
@@ -95,7 +95,7 @@ FCC / LED / 4G below is as reported by users on the listed combinations with a s
 
 The 4G column is DJI's own Cellular Dongle 2 support. 4G is turned on in DJI Fly; FreeFCC only reports whether the link is up.
 
-Tested on DJI RC 2 firmware v10.00.0700 and DJI RC Pro 2. Older firmware versions should also work, and future versions will likely continue to work unless DJI patches the DUML param write path.
+Tested on DJI RC 2 firmware v10.00.0700 and DJI RC Pro 2. Older aircraft firmware works; the newer aircraft firmware versions in the warning above may ignore the switch even though every frame is acknowledged.
 
 If you test it on a model or firmware version not listed here, please [open an issue](https://github.com/doesthings/FreeFCC/issues) and let me know — include the FCC Diagnostic report from the Info tab if the region did not verify.
 
@@ -210,23 +210,20 @@ Each command is a small binary packet with a magic byte (`0x55`), a header with 
 
 ### Region switch and verification
 
-`fcc.json` is sent in two rounds. It is the frame set that v1.5.0–v1.5.5 shipped and users confirmed on real RC 2 hardware, minus three frames that never touched the radio region:
+`fcc.json` is sent in two rounds. It is the exact 21-frame sequence that v1.5.0–v1.5.5 shipped and users confirmed on real RC 2 hardware.
 
-- two `06:72` frames, the RC's stick-value-lock command. The old keepalive sent them every 2 seconds, which is what froze the zoom/right wheel on some controllers;
-- one flight-controller `max_height` write.
-
-The frames that carry the FCC switch are the both-band country-code write (`07:30`, `AU`) and the SDR force-FCC register write (`09:27`, `0xffff0048 = 2`). They are unchanged.
+The switch is carried by the RADIO region command, `06:72` (command set 6, command ID 114): one frame sets the region descriptor to FCC (`…0100`) and one frame commits it (`…01FF`), both inside AUTOTEST service mode. The both-band country-code write (`07:30`, `AU`) and the SDR force-FCC register write (`09:27`, `0xffff0048 = 2`) are sent as well, in the same order and with the same timing as v1.5.5.
 
 After writing, the app reads the region back (`07:19`). The DUML proxy interleaves telemetry with replies, so the app scans everything it receives for the frame that really answers the query (CRC, sequence, routing and command all have to match):
 
 - **Verified**: the radio reports the FCC region.
 - **Sent**: every frame was written, but the radio did not answer the query (common). This is the normal success result.
-- **Mismatch**: the radio still reports a CE region. Re-apply, and use the keepalive.
+- **Mismatch**: the radio still reports a CE region. Re-apply, and keep the keepalive on.
 - **Failed**: the controller could not be reached at all.
 
-The keepalive checks the region every 5 seconds. While it reads FCC it does nothing. When it reads CE, it re-sends the two radio frames above (`fcc_keepalive.json`). When the radio never answers, it re-sends them every 10 seconds. It sends no RC or flight-controller commands.
+The keepalive re-sends the four radio hold frames (`fcc_keepalive.json`) every 2 seconds, unconditionally, exactly like v1.5.x: AUTOTEST enter service mode, RADIO set FCC, RADIO commit, AUTOTEST exit. It never sends stick values or flight-controller parameters. DJI Fly can reset the region without notifying the app, so the hold runs on a fixed 2 s cadence rather than being gated on a readback.
 
-CE restore (`ce_restore.json`) writes the `DE` country code for both bands. The force-FCC register has no documented "off" value, so FreeFCC does not guess one; if DJI Fly still shows FCC after a restore, restart the aircraft and the controller.
+CE restore (`ce_restore.json`) sends the RADIO reset-to-default frame (`06:72`, payload `…0100`) that the v1.5.x releases used. It returns the radio to its factory-flashed region: CE on CE units, FCC on factory-FCC units. If DJI Fly still shows FCC after a restore and a restart, the aircraft was factory-configured for FCC.
 
 ### 4G
 
@@ -261,9 +258,9 @@ FreeFCC's `DumlBuilder` implements the documented CRC-8 (polynomial 0x8C reflect
 ```
 app/src/main/
   assets/profiles/
-    fcc.json           18 frames x 2 rounds, FCC switch
-    fcc_keepalive.json  2 radio-only frames, re-sent by the keepalive when needed
-    ce_restore.json    5 frames, CE region restore
+    fcc.json           21 frames x 2 rounds, FCC switch (v1.5.5 sequence)
+    fcc_keepalive.json  4 radio-only hold frames, re-sent every 2 s
+    ce_restore.json    1 frame, reset the radio to its factory region
     device_info.json   1 frame, version inquiry
     led_on.json        1 frame, LED on (port 40007)
     led_off.json       1 frame, LED off (port 40007)
@@ -274,8 +271,7 @@ app/src/main/
     ApplyPolicy.kt     Decides verified / sent / mismatch / failed
     WlmProbe.kt        Reads the radio link mode (SDR / TRANSITIONAL / HYBRID)
     DiagnosticReport.kt Copyable per-frame FCC diagnostic report
-    KeepalivePolicy.kt Read-first keepalive decision (pure, unit-tested)
-    FccKeepaliveService.kt Foreground keepalive service
+    FccKeepaliveService.kt Foreground keepalive service (2 s hold cadence)
     FccViewModel.kt    State management + business logic
     MainActivity.kt    Compose UI with animations
   res/

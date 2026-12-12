@@ -82,7 +82,7 @@ data class AppState(
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val APP_VERSION = "1.6.1"
+        const val APP_VERSION = "1.6.2"
 
         /**
          * How long a user action waits for a background keepalive write to
@@ -337,6 +337,17 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                     log("Connection failed — is the drone powered on?")
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                update {
+                    copy(
+                        status = "disconnected",
+                        message = "Connection error: ${e.message}",
+                        isConnected = false
+                    )
+                }
+                log("Connect error: ${e.message}")
             } finally {
                 endHardwareOp()
             }
@@ -346,8 +357,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     // --- FCC ---
 
     /**
-     * Switches the radio to FCC mode with the 18-frame FCC profile over the
-     * DUML proxy — the same frames and timing v1.5.0–v1.5.5 used.
+     * Switches the radio to FCC mode with the 21-frame FCC profile over the
+     * DUML proxy — the exact frames and timing v1.5.0–v1.5.5 used.
      */
     fun enableFcc() {
         if (!beginHardwareOp()) {
@@ -361,6 +372,14 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 val result = applyRegion(Region.FCC)
                 publishApplyResult(result)
+                // FCC only sticks while DJI Fly is running if the hold frames
+                // keep being sent. Start the keepalive right after a switch the
+                // controller accepted, exactly like Auto-FCC does.
+                if (result.verdict.outcome != ApplyOutcome.FAILED && !_state.value.isKeepaliveRunning) {
+                    update { copy(isKeepaliveRunning = true) }
+                    FccKeepaliveService.start(app)
+                    log("Keepalive started — re-applying the radio hold frames every 2 s")
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -465,7 +484,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         }
         update { copy(isKeepaliveRunning = true) }
         FccKeepaliveService.start(app)
-        log("Started FCC keepalive — checks the region every ${KeepalivePolicy.TICK_MS / 1000}s and re-applies it if it drops to CE")
+        log("Started FCC keepalive — re-applies the radio hold frames every ${FccKeepaliveService.TICK_MS / 1000}s")
     }
 
     /** Stops the keepalive foreground service. */
@@ -805,6 +824,10 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 } else {
                     log("Aircraft S/N not detected (active query + 5s passive listen). Power on and link the aircraft with the live view up, or enter the serial manually.")
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("Serial probe error: ${e.message}")
             } finally {
                 update { copy(isProbingSerial = false) }
                 endHardwareOp()
@@ -861,6 +884,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private var downloadedApk: java.io.File? = null
+    private var downloadedApkVersion: String? = null
 
     /**
      * Checks if the app can install packages. If not, opens the system
@@ -915,6 +939,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             }
 
             downloadedApk = file
+            downloadedApkVersion = info.version
             update { copy(isDownloadingUpdate = false, updateDownloadProgress = 1f, isUpdateDownloaded = true) }
             log("Update downloaded — tap Install to apply")
         }
@@ -924,6 +949,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     fun reDownloadUpdate() {
         if (_state.value.isDownloadingUpdate) return
         downloadedApk = null
+        downloadedApkVersion = null
         update { copy(isUpdateDownloaded = false) }
         downloadUpdate()
     }
@@ -931,6 +957,16 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     fun installUpdate() {
         val file = downloadedApk ?: run {
             log("No downloaded APK found — download first")
+            return
+        }
+        val offeredVersion = _state.value.updateInfo?.version
+        if (offeredVersion != null && downloadedApkVersion != null && downloadedApkVersion != offeredVersion) {
+            // A newer release was found after this APK was downloaded.
+            // Installing the old file would silently downgrade the update path.
+            log("Downloaded APK is v$downloadedApkVersion, but v$offeredVersion is offered — download again")
+            downloadedApk = null
+            downloadedApkVersion = null
+            update { copy(isUpdateDownloaded = false) }
             return
         }
         if (!file.exists()) {

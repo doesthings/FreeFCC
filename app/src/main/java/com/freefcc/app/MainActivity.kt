@@ -1,7 +1,9 @@
 package com.freefcc.app
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -70,6 +72,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // The keepalive runs as a foreground service; Android 13+ hides its
+        // notification unless this is granted. The service still runs without
+        // it, so this is a transparency prompt, not a functional gate.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
         viewModel.init()
 
         setContent {
@@ -1180,7 +1190,7 @@ private fun KeepaliveRow(state: AppState, viewModel: FccViewModel) {
             Text("Keepalive", color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(2.dp))
             Text(
-                if (state.isKeepaliveRunning) "Checking the region every 5 s, re-applying if it drops to CE"
+                if (state.isKeepaliveRunning) "Re-applying FCC every 2 s so DJI Fly cannot reset it to CE"
                 else "Re-apply while DJI Fly runs, in case it resets the region",
                 color = if (state.isKeepaliveRunning) Green else TextGray,
                 fontSize = 11.sp,

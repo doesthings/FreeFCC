@@ -37,19 +37,21 @@ object DiagnosticReport {
                 a.retCode?.let { "%02x".format(it) } ?: "-"
             ))
             // UNMATCHED bytes are raw proxy traffic (possibly telemetry that
-            // carries the aircraft serial) — show only the frame header part.
-            sb.appendLine(toHex(a.bytes, if (a.status == AckStatus.UNMATCHED) 16 else 32))
+            // carries the aircraft serial) — show the 11-byte frame header only.
+            sb.appendLine(toHex(a.bytes, if (a.status == AckStatus.UNMATCHED) 11 else 32))
         }
         return sb.toString().trimEnd()
     }
 
     /**
-     * Keeps the first 4 and last 2 characters of the serial so reports can be
-     * posted publicly without exposing the full aircraft serial.
+     * Keeps the first 4 and last 2 characters of a long serial so reports can
+     * be posted publicly. Short (model-code) serials are masked down to their
+     * last 2 characters instead of being printed in full.
      */
     fun maskSerial(serial: String): String = when {
         serial.isEmpty() -> "not detected"
-        serial.length <= 6 -> serial
+        serial.length <= 2 -> "*".repeat(serial.length)
+        serial.length <= 6 -> "*".repeat(serial.length - 2) + serial.takeLast(2)
         else -> serial.take(4) + "*".repeat(serial.length - 6) + serial.takeLast(2)
     }
 

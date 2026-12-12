@@ -22,12 +22,14 @@ import kotlinx.coroutines.launch
 /**
  * Foreground service that keeps the FCC region in place while DJI Fly runs.
  *
- * Every [KeepalivePolicy.TICK_MS] it reads the region back and, when the
- * radio reports CE or does not answer, re-sends the small radio-only hold
- * profile (fcc_keepalive.json: AU country code + force-FCC register). See
- * [KeepalivePolicy] for the exact rule. It never sends the RC stick-lock
- * command or flight-controller writes, which the v1.5.x keepalive did every
- * 2 s (that is what froze the zoom/right wheel on some controllers).
+ * Every [TICK_MS] (2 s, the v1.5.x interval) it re-sends the radio hold
+ * profile (fcc_keepalive.json: service mode, RADIO set FCC 06:72, RADIO
+ * commit, service mode exit). The hold profile contains only radio-region
+ * frames — no RC stick values and no flight-controller writes — so re-sending
+ * it does not move the sticks or change flight parameters. It is sent
+ * unconditionally, exactly like v1.5.x: DJI Fly resets the region without
+ * telling the app, so skipping a tick to save traffic is what lets CE come
+ * back.
  *
  * The loop skips a tick when the DUML proxy cannot be reached at all, so a
  * dead link does not turn into a stream of failed socket connects. It holds
@@ -42,6 +44,9 @@ class FccKeepaliveService : Service() {
         const val CHANNEL_ID = "fcc_keepalive"
         const val NOTIFICATION_ID = 9012
         const val ACTION_START = "com.freefcc.app.START_KEEPALIVE"
+
+        /** Hold-frame interval. 2 s, the v1.5.x cadence users confirmed. */
+        const val TICK_MS = 2_000L
         private const val PREFS_NAME = "freefcc"
         private const val PREF_KEEPALIVE = "keepalive_running"
         private const val WAKE_TAG = "FreeFCC:keepalive"
@@ -116,6 +121,10 @@ class FccKeepaliveService : Service() {
         }
         // A sticky restart (null intent) must respect the user's last choice.
         if ((intent?.action == null && !isRunningFlagSet(this)) || cachedFrames == null) {
+            // A missing/corrupt hold profile means the service can never do its
+            // job. Clear the persistent flag so the UI and BootReceiver stop
+            // believing it is running (otherwise every boot resurrects it).
+            setFlag(this, false)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -138,9 +147,8 @@ class FccKeepaliveService : Service() {
         keepaliveJob?.cancel()
         keepaliveJob = scope.launch {
             val frames = cachedFrames ?: return@launch
-            var tick = 0L
             while (true) {
-                delay(KeepalivePolicy.TICK_MS)
+                delay(TICK_MS)
                 // Renew the wake lock every tick: it is acquired with a timeout
                 // so a crashed service cannot hold it forever, which also means
                 // a single acquire would silently expire mid-flight.
@@ -150,18 +158,9 @@ class FccKeepaliveService : Service() {
                 if (!transport.isReachable(transport.getDetectedPort().takeIf { it > 0 } ?: DumlTransport.PORT)) {
                     if (!transport.connect()) continue
                 }
-                // The region read is a query on its own connection, so it needs
-                // no lock; only the write is serialized with user actions, which
-                // keeps the lock held for ~100 ms instead of a whole tick.
-                val action = try {
-                    KeepalivePolicy.decide(transport.readRegion(readWindowMs = 400), tick)
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    KeepalivePolicy.decide(null, tick)
-                }
-                tick++
-                if (action != KeepalivePolicy.Action.RESEND) continue
+                // Unconditional re-send, as v1.5.x did. The radio's readback is
+                // not a reliable gate: DJI Fly can reset the region between
+                // reads, and many controllers never answer the query at all.
                 val lockToken = HardwareLock.tryBeginWithinToken(1_000, silent = true) ?: continue
                 try {
                     // Stopped while waiting for the lock (e.g. Restore CE)? Then

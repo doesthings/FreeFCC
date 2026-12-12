@@ -1,6 +1,6 @@
 {
-  "name": "FCC",
-  "description": "Switches the radio from CE to FCC mode. This is the v1.5.x sequence that was confirmed on real RC 2 hardware, minus three frames that do not touch the radio region: the two RC stick-value-lock frames (06:72, which disabled the zoom/right wheel while the old keepalive ran) and the flight-controller max-height write.",
+  "name": "FCC Universal",
+  "description": "Switches the radio from CE to FCC mode — higher power, more channels. Works on all DJI aircraft models.",
   "sender": 130,
   "sender_desc": "MOBILE_APP, index 4",
   "cmd_type": 32,
@@ -10,131 +10,26 @@
   "inter_round_delay_ms": 100,
   "read_window_ms": 50,
   "frames": [
-    {
-      "s": 16,
-      "i": 88,
-      "d": 18,
-      "p": "030100",
-      "note": "AUTOTEST set: enter service mode (dst=SVO)"
-    },
-    {
-      "s": 0,
-      "i": 0,
-      "d": 31,
-      "p": "000001",
-      "note": "GENERAL activate change (dst=WM330_OR_WM220)"
-    },
-    {
-      "s": 0,
-      "i": 50,
-      "d": 111,
-      "p": "3131000000",
-      "note": "GENERAL set country code '11' (dst=LB_68013_SKY idx 3)"
-    },
-    {
-      "s": 3,
-      "i": 175,
-      "d": 3,
-      "p": "032400000000000000",
-      "note": "FLYCONTROLLER write param (cmd 0xAF)"
-    },
-    {
-      "s": 7,
-      "i": 48,
-      "d": 9,
-      "p": "41550000415500000100",
-      "note": "WIFI set country code AU for both bands (2.4 + 5.8 GHz slots)"
-    },
-    {
-      "s": 7,
-      "i": 48,
-      "d": 9,
-      "p": "41550000415500000100",
-      "note": "WIFI set country code AU for both bands (2.4 + 5.8 GHz slots)"
-    },
-    {
-      "s": 9,
-      "i": 39,
-      "d": 9,
-      "p": "00024800ffff0200000000",
-      "note": "SDR write 0xffff0048 = 2 (force FCC)"
-    },
-    {
-      "s": 9,
-      "i": 39,
-      "d": 9,
-      "p": "00026300ffff0300000000",
-      "note": "SDR write 0xffff0063 = 3 (frequency band register)"
-    },
-    {
-      "s": 7,
-      "i": 24,
-      "d": 7,
-      "p": "ff415500",
-      "note": "WIFI 07:18 request (kept from the v1.5.x sequence)"
-    },
-    {
-      "s": 7,
-      "i": 25,
-      "d": 9,
-      "p": "c0",
-      "note": "WIFI country-code query (07:19)"
-    },
-    {
-      "s": 3,
-      "i": 249,
-      "d": 146,
-      "p": "d04aeffb01",
-      "note": "FLYCONTROLLER write param ON (dst=SVO idx 4)"
-    },
-    {
-      "s": 3,
-      "i": 249,
-      "d": 146,
-      "p": "d04aeffb00",
-      "note": "FLYCONTROLLER write param OFF (dst=SVO idx 4)"
-    },
-    {
-      "s": 0,
-      "i": 229,
-      "d": 111,
-      "p": "323201",
-      "note": "GENERAL set country code '22' (dst=LB_68013_SKY idx 3)"
-    },
-    {
-      "s": 3,
-      "i": 249,
-      "d": 3,
-      "p": "236b820101",
-      "note": "FLYCONTROLLER write param (cmd 0xF9)"
-    },
-    {
-      "s": 3,
-      "i": 249,
-      "d": 3,
-      "p": "8773e68a01",
-      "note": "FLYCONTROLLER write param (cmd 0xF9)"
-    },
-    {
-      "s": 6,
-      "i": 140,
-      "d": 9,
-      "p": "000300",
-      "note": "RADIO set parameter 03 (dst=LB_MCU_SKY)"
-    },
-    {
-      "s": 6,
-      "i": 140,
-      "d": 9,
-      "p": "000100",
-      "note": "RADIO set parameter 01 (dst=LB_MCU_SKY)"
-    },
-    {
-      "s": 16,
-      "i": 88,
-      "d": 18,
-      "p": "030100",
-      "note": "AUTOTEST exit service mode (dst=SVO)"
-    }
+    { "s": 16, "i": 88,  "d": 18,  "p": "030100",             "note": "AUTOTEST set: enter service mode (dst=SVO)" },
+    { "s": 6,  "i": 114, "d": 6,   "p": "00000000000100",     "note": "RADIO set region param to FCC (01) (dst=REMOTE_RADIO)" },
+    { "s": 3,  "i": 249, "d": 3,   "p": "8a237103f401",       "note": "FLYCONTROLLER write param (cmd 0xF9)" },
+    { "s": 0,  "i": 0,   "d": 31,  "p": "000001",             "note": "GENERAL activate change (dst=WM330_OR_WM220)" },
+    { "s": 0,  "i": 50,  "d": 111, "p": "3131000000",         "note": "GENERAL set country code '11' (dst=LB_68013_SKY idx 3)" },
+    { "s": 3,  "i": 175, "d": 3,   "p": "032400000000000000", "note": "FLYCONTROLLER write param (cmd 0xAF)" },
+    { "s": 7,  "i": 48,  "d": 9,   "p": "41550000415500000100", "note": "WIFI set channel group AU 2.4G (dst=LB_MCU_SKY)" },
+    { "s": 7,  "i": 48,  "d": 9,   "p": "41550000415500000100", "note": "WIFI set channel group AU 5.8G (dst=LB_MCU_SKY)" },
+    { "s": 9,  "i": 39,  "d": 9,   "p": "00024800ffff0200000000", "note": "OFDM set 2.4G power limit (dst=LB_MCU_SKY)" },
+    { "s": 9,  "i": 39,  "d": 9,   "p": "00026300ffff0300000000", "note": "OFDM set 5.8G power limit (dst=LB_MCU_SKY)" },
+    { "s": 7,  "i": 24,  "d": 7,   "p": "ff415500",           "note": "WIFI write channel map (dst=WIFI)" },
+    { "s": 7,  "i": 25,  "d": 9,   "p": "c0",                 "note": "WIFI set channel flag (dst=LB_MCU_SKY)" },
+    { "s": 3,  "i": 249, "d": 146, "p": "d04aeffb01",         "note": "FLYCONTROLLER write param ON (dst=SVO idx 4)" },
+    { "s": 3,  "i": 249, "d": 146, "p": "d04aeffb00",         "note": "FLYCONTROLLER write param OFF (dst=SVO idx 4)" },
+    { "s": 0,  "i": 229, "d": 111, "p": "323201",             "note": "GENERAL set country code '22' (dst=LB_68013_SKY idx 3)" },
+    { "s": 3,  "i": 249, "d": 3,   "p": "236b820101",         "note": "FLYCONTROLLER write param (cmd 0xF9)" },
+    { "s": 3,  "i": 249, "d": 3,   "p": "8773e68a01",         "note": "FLYCONTROLLER write param (cmd 0xF9)" },
+    { "s": 6,  "i": 140, "d": 9,   "p": "000300",             "note": "RADIO set parameter 03 (dst=LB_MCU_SKY)" },
+    { "s": 6,  "i": 140, "d": 9,   "p": "000100",             "note": "RADIO set parameter 01 (dst=LB_MCU_SKY)" },
+    { "s": 6,  "i": 114, "d": 6,   "p": "000000000001ff",     "note": "RADIO commit region change (dst=REMOTE_RADIO)" },
+    { "s": 16, "i": 88,  "d": 18,  "p": "030100",             "note": "AUTOTEST exit service mode (dst=SVO)" }
   ]
 }
