@@ -91,6 +91,9 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
          */
         private const val USER_LOCK_WAIT_MS = 600L
 
+        /** Auto-FCC connection attempts, 2 s apart. */
+        private const val AUTO_CONNECT_ATTEMPTS = 10
+
         /** How long the diagnostic waits for each frame's ACK. */
         private const val DIAGNOSTIC_ACK_WINDOW_MS = 400
     }
@@ -199,7 +202,18 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
                 // Try to connect — scans all known ports
                 update { copy(status = "connecting", message = "Auto-connecting...") }
-                if (!transport.connect()) {
+                // Right after the controller boots, DJI's local services can
+                // take a few seconds to come up; retry instead of giving up on
+                // the first miss (about 20 s in total).
+                var found = transport.connect()
+                var attempt = 1
+                while (!found && attempt < AUTO_CONNECT_ATTEMPTS) {
+                    update { copy(message = "Waiting for the controller... ($attempt/$AUTO_CONNECT_ATTEMPTS)") }
+                    delay(2000)
+                    found = transport.connect()
+                    attempt++
+                }
+                if (!found) {
                     log("Auto-FCC: controller not found — is the drone powered on?")
                     update { copy(status = "disconnected", message = "Controller not found. Auto-FCC will retry when you tap Connect.") }
                     return@runOnIO
