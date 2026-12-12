@@ -71,10 +71,28 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Check the tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          NAME=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
+          APP=$(sed -n 's/.*const val APP_VERSION = "\(.*\)".*/\1/p' app/src/main/java/com/freefcc/app/FccViewModel.kt)
+          echo "tag=$TAG versionName=$NAME APP_VERSION=$APP"
+          if [ "$TAG" != "$NAME" ] || [ "$TAG" != "$APP" ]; then
+            echo "::error::Tag v$TAG does not match versionName ($NAME) / APP_VERSION ($APP)" >&2
+            exit 1
+          fi
+
       - name: Check signing secrets are present
         id: secrets
         run: |
           if [ -z "$SIGNING_KEYSTORE_B64" ] || [ -z "$SIGNING_STORE_PASSWORD" ] || [ -z "$SIGNING_KEY_ALIAS" ] || [ -z "$SIGNING_KEY_PASSWORD" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              # A tag without a signed APK leaves the release with no
+              # app-release.apk, which breaks the in-app updater and the site.
+              echo "::error::Signing secrets are missing; refusing to publish an unsigned release." >&2
+              exit 1
+            fi
             echo "have_secrets=false" >> "$GITHUB_OUTPUT"
             echo "Warning: signing secrets not configured — skipping signed build." >&2
           else
