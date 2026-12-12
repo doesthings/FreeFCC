@@ -43,8 +43,16 @@ data class UpdateInfo(
         return false
     }
 
-    private fun parseVersion(v: String): List<Int> {
-        return v.removePrefix("v").split(".").mapNotNull { it.toIntOrNull() }
+    companion object {
+        /**
+         * "v1.6.1" / "V1.6.1" / "1.6.1" -> [1, 6, 1]. Each segment counts by
+         * its leading digits, so "1.7.0-rc1" -> [1, 7, 0] instead of silently
+         * dropping the last segment and comparing as 1.7.
+         */
+        internal fun parseVersion(v: String): List<Int> =
+            v.trim().removePrefix("v").removePrefix("V").split(".").map { seg ->
+                seg.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+            }
     }
 }
 
@@ -95,6 +103,14 @@ internal fun sizesAcceptable(
 
 object UpdateChecker {
 
+    /** Why the last [fetchLatest] / [downloadApk] call failed, for the activity log. */
+    @Volatile
+    var lastError: String = ""
+        private set
+
+    /** The asset name the release workflow publishes and the site links to. */
+    private const val PREFERRED_ASSET = "app-release.apk"
+
     private const val REPO = "doesthings/FreeFCC"
     private const val API_URL = "https://api.github.com/repos/$REPO/releases/latest"
 
@@ -113,7 +129,15 @@ object UpdateChecker {
                 setRequestProperty("User-Agent", "FreeFCC-App")
             }
 
-            if (conn.responseCode != 200) return null
+            val code = conn.responseCode
+            if (code != 200) {
+                lastError = when (code) {
+                    403, 429 -> "GitHub rate limit reached (HTTP $code) — try again later"
+                    404 -> "no published release found (HTTP 404)"
+                    else -> "GitHub answered HTTP $code"
+                }
+                return null
+            }
 
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(body)
@@ -123,24 +147,29 @@ object UpdateChecker {
             val changelog = json.optString("body", "").trim()
             val publishedAt = json.optString("published_at", "")
 
-            // Find the first APK asset
-            val assets = json.optJSONArray("assets") ?: return null
-            var apkUrl: String? = null
-            var apkSize = 0L
-            var sha256: String? = null
-            for (i in 0 until assets.length()) {
-                val asset = assets.getJSONObject(i)
-                val nameField = asset.optString("name", "")
-                if (nameField.endsWith(".apk", ignoreCase = true)) {
-                    apkUrl = asset.optString("browser_download_url", "")
-                    apkSize = asset.optLong("size", 0)
-                    // GitHub returns "sha256:<hex>" in the digest field.
-                    sha256 = asset.optString("digest", "").removePrefix("sha256:").ifEmpty { null }
-                    break
-                }
+            // Prefer app-release.apk (the signed build CI publishes); fall
+            // back to the first .apk asset for older releases.
+            val assets = json.optJSONArray("assets")
+            if (assets == null) {
+                lastError = "the latest release has no files attached yet"
+                return null
             }
-
-            if (apkUrl == null) return null
+            val apkAssets = (0 until assets.length()).map { assets.getJSONObject(it) }
+                .filter { it.optString("name", "").endsWith(".apk", ignoreCase = true) }
+            val asset = apkAssets.firstOrNull { it.optString("name", "") == PREFERRED_ASSET }
+                ?: apkAssets.firstOrNull()
+            if (asset == null) {
+                lastError = "the latest release has no APK attached yet"
+                return null
+            }
+            val apkUrl = asset.optString("browser_download_url", "").ifEmpty {
+                lastError = "the release APK has no download URL"
+                return null
+            }
+            val apkSize = asset.optLong("size", 0)
+            // GitHub returns "sha256:<hex>" in the digest field.
+            val sha256 = asset.optString("digest", "").removePrefix("sha256:").ifEmpty { null }
+            lastError = ""
 
             UpdateInfo(
                 version = tagName,
@@ -153,6 +182,7 @@ object UpdateChecker {
             )
         } catch (e: Exception) {
             Log.w("FreeFCC-Update", "fetchLatest failed: ${e.javaClass.simpleName}: ${e.message}")
+            lastError = networkReason(e)
             null
         } finally {
             conn?.disconnect()
@@ -178,10 +208,15 @@ object UpdateChecker {
                 setRequestProperty("User-Agent", "FreeFCC-App")
             }
 
-            if (conn.responseCode != 200) return null
+            if (conn.responseCode != 200) {
+                lastError = "download failed: HTTP ${conn.responseCode}"
+                return null
+            }
 
             val contentLength = conn.contentLengthLong // -1 when the server sent no length
-            val totalBytes = contentLength.coerceAtLeast(1L)
+            // Without a Content-Length, use the release-metadata size so the
+            // progress bar does not jump straight to 100 %.
+            val totalBytes = listOf(contentLength, info.apkSize).firstOrNull { it > 0 } ?: 1L
             val outputDir = File(context.cacheDir, "updates").apply { mkdirs() }
             val outputFile = File(outputDir, "freefcc_update.apk")
             val md = info.sha256?.let { MessageDigest.getInstance("SHA-256") }
@@ -207,6 +242,7 @@ object UpdateChecker {
             if (md != null) {
                 val actual = md.digest().joinToString("") { "%02x".format(it) }
                 if (!actual.equals(info.sha256, ignoreCase = true)) {
+                    lastError = "the downloaded file does not match the release checksum — download again"
                     outputFile.delete()
                     return null
                 }
@@ -217,6 +253,7 @@ object UpdateChecker {
             // no-SHA-256 rule.
             if (!sizesAcceptable(downloaded, contentLength, info.apkSize, info.sha256 != null)) {
                 Log.w("FreeFCC-Update", "downloadApk refused: size mismatch (downloaded=$downloaded, contentLength=$contentLength, apkSize=${info.apkSize}, hasSha256=${info.sha256 != null})")
+                lastError = "the download was incomplete ($downloaded of ${maxOf(contentLength, info.apkSize)} bytes) — download again"
                 outputFile.delete()
                 return null
             }
@@ -231,17 +268,28 @@ object UpdateChecker {
             }
             if (!hasApkZipSignature(header.copyOf(headerLen))) {
                 Log.w("FreeFCC-Update", "downloadApk refused: not a ZIP/APK signature")
+                lastError = "the server did not return an APK (a captive portal or proxy page?)"
                 outputFile.delete()
                 return null
             }
 
+            lastError = ""
             outputFile
         } catch (e: Exception) {
             Log.w("FreeFCC-Update", "downloadApk failed: ${e.javaClass.simpleName}: ${e.message}")
+            lastError = networkReason(e)
             try { File(context.cacheDir, "updates/freefcc_update.apk").delete() } catch (_: Exception) {}
             null
         } finally {
             conn?.disconnect()
         }
+    }
+
+    private fun networkReason(e: Exception): String = when (e) {
+        is java.net.UnknownHostException -> "no internet connection (could not resolve GitHub)"
+        is java.net.SocketTimeoutException -> "the connection timed out"
+        is javax.net.ssl.SSLException -> "secure connection failed (check the controller's date and time)"
+        is java.io.IOException -> "network error: ${e.message ?: e.javaClass.simpleName}"
+        else -> "${e.javaClass.simpleName}: ${e.message}"
     }
 }

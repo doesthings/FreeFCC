@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -821,7 +822,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             if (info == null) {
                 // Don't save lastCheck on failure — let the user retry immediately.
                 update { copy(isCheckingUpdate = false, updateChecked = true) }
-                log("Update check failed — no internet or GitHub unreachable. Tap Retry to try again.")
+                log("Update check failed — ${UpdateChecker.lastError.ifEmpty { "GitHub unreachable" }}. Tap Retry to try again.")
                 return@runOnIO
             }
 
@@ -895,7 +896,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
             if (file == null) {
                 update { copy(isDownloadingUpdate = false, updateDownloadProgress = 0f) }
-                log("Update download failed — check your Wi-Fi connection. The RC2 needs Wi-Fi to download updates.")
+                log("Update download failed — ${UpdateChecker.lastError.ifEmpty { "check the controller's Wi-Fi connection" }}.")
                 return@runOnIO
             }
 
@@ -1085,8 +1086,16 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         update { copy(logMessages = (listOf(entry) + logMessages).take(50)) }
     }
 
-    /** Launches a coroutine on Dispatchers.IO for network operations. */
+    /**
+     * Launches a coroutine on Dispatchers.IO for network operations.
+     *
+     * ATOMIC start: callers often take [HardwareLock] *before* calling this and
+     * release it in the block's finally. With the default start, a coroutine
+     * cancelled before it begins (screen closed in that instant) never runs
+     * its block, so the lock would stay held and the keepalive could never
+     * write again until the process died.
+     */
     private fun runOnIO(block: suspend () -> Unit) {
-        viewModelScope.launch(Dispatchers.IO) { block() }
+        viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.ATOMIC) { block() }
     }
 }
