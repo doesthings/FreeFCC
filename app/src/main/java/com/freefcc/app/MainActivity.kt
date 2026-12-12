@@ -28,6 +28,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
@@ -97,8 +98,10 @@ private fun AppRoot(viewModel: FccViewModel) {
     val scope = rememberCoroutineScope()
 
     val entrance = remember { Animatable(0f) }
+    var entranceDone by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         entrance.animateTo(1f, tween(700, easing = EaseOutCubic))
+        entranceDone = true
     }
 
     Box(
@@ -111,7 +114,12 @@ private fun AppRoot(viewModel: FccViewModel) {
                     endY = Float.POSITIVE_INFINITY
                 )
             )
-            .alpha(entrance.value)
+            .then(
+                // Alpha is applied in the layer (draw phase) and dropped entirely once
+                // the fade-in is over, so the screen is not kept in an offscreen layer.
+                if (entranceDone) Modifier
+                else Modifier.graphicsLayer { alpha = entrance.value }
+            )
     ) {
         // Ambient glow — decorative only
         Box(
@@ -337,7 +345,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
 
                     Spacer(Modifier.height(16.dp))
 
-                    // Aircraft serial — embedded in every 4G frame. Auto-detect
+                    // Aircraft serial — shown and used for diagnostics only. Auto-detect
                     // (active query, then telemetry) or type it in if detection fails.
                     var serialField by remember(state.aircraftSerial, state.manualSerial) {
                         mutableStateOf(state.manualSerial.ifEmpty { state.aircraftSerial })
@@ -912,12 +920,12 @@ private fun SupportPage() {
 
         // Pulsing heart with glow
         val heartPulse = rememberInfiniteTransition(label = "heart")
-        val heartScale by heartPulse.animateFloat(
+        val heartScale = heartPulse.animateFloat(
             1f, 1.15f,
             infiniteRepeatable(tween(900, easing = EaseInOutSine), RepeatMode.Reverse),
             label = "heartScale"
         )
-        val heartGlow by heartPulse.animateFloat(
+        val heartGlow = heartPulse.animateFloat(
             0.04f, 0.10f,
             infiniteRepeatable(tween(900, easing = EaseInOutSine), RepeatMode.Reverse),
             label = "heartGlow"
@@ -927,18 +935,24 @@ private fun SupportPage() {
             Box(
                 Modifier
                     .size(110.dp)
-                    .background(
-                        Brush.radialGradient(
-                            listOf(Red.copy(heartGlow), Color.Transparent),
-                            radius = 120f
+                    .drawBehind {
+                        drawRect(
+                            Brush.radialGradient(
+                                listOf(Red.copy(heartGlow.value), Color.Transparent),
+                                center = center,
+                                radius = 120f
+                            )
                         )
-                    )
+                    }
             )
             Icon(
                 Icons.Filled.Favorite,
                 null,
                 tint = Red.copy(0.7f),
-                modifier = Modifier.size(56.dp).scale(heartScale)
+                modifier = Modifier.size(56.dp).graphicsLayer {
+                    scaleX = heartScale.value
+                    scaleY = heartScale.value
+                }
             )
         }
 
@@ -1046,7 +1060,7 @@ private fun SupportPage() {
 @Composable
 private fun AppHeader(model: String) {
     val glow = rememberInfiniteTransition(label = "hdr")
-    val glowAlpha by glow.animateFloat(
+    val glowAlpha = glow.animateFloat(
         0.5f, 0.9f,
         infiniteRepeatable(tween(2800, easing = EaseInOutSine), RepeatMode.Reverse),
         label = "hdrGlow"
@@ -1060,16 +1074,20 @@ private fun AppHeader(model: String) {
             Box(
                 Modifier
                     .size(200.dp, 60.dp)
-                    .background(
-                        Brush.radialGradient(
-                            listOf(Cyan.copy(glowAlpha * 0.12f), Color.Transparent),
-                            radius = 140f
+                    .drawBehind {
+                        drawRect(
+                            Brush.radialGradient(
+                                listOf(Cyan.copy(glowAlpha.value * 0.12f), Color.Transparent),
+                                center = center,
+                                radius = 140f
+                            )
                         )
-                    )
+                    }
             )
             Text(
                 "FreeFCC",
-                color = Cyan.copy(alpha = glowAlpha),
+                color = Cyan,
+                modifier = Modifier.graphicsLayer { alpha = glowAlpha.value },
                 fontSize = 32.sp,
                 fontWeight = FontWeight.Black,
                 letterSpacing = 1.sp
@@ -1113,11 +1131,10 @@ private fun ConnectionPill(state: AppState) {
     }
 
     // Pulsing glow when connected
-    val glowAlpha: Float = if (state.isConnected) {
+    val glowAlpha: State<Float>? = if (state.isConnected) {
         val t = rememberInfiniteTransition(label = "pill")
-        val a by t.animateFloat(0.1f, 0.25f, infiniteRepeatable(tween(1800), RepeatMode.Reverse), label = "pillGlow")
-        a
-    } else 0f
+        t.animateFloat(0.1f, 0.25f, infiniteRepeatable(tween(1800), RepeatMode.Reverse), label = "pillGlow")
+    } else null
 
     Surface(
         color = color.copy(0.1f),
@@ -1125,10 +1142,14 @@ private fun ConnectionPill(state: AppState) {
         border = BorderStroke(1.dp, color.copy(0.3f)),
         modifier = Modifier
             .padding(4.dp)
-            .scale(bounce.value)
+            .graphicsLayer {
+                scaleX = bounce.value
+                scaleY = bounce.value
+            }
             .drawBehind {
-                if (glowAlpha > 0f) {
-                    drawCircle(color.copy(glowAlpha), radius = size.maxDimension * 0.75f)
+                val g = glowAlpha?.value ?: 0f
+                if (g > 0f) {
+                    drawCircle(color.copy(g), radius = size.maxDimension * 0.75f)
                 }
             }
     ) {
@@ -1360,11 +1381,11 @@ private fun DividerLine(alpha: Float = 0.5f) {
 @Composable
 private fun StatusDot(color: Color) {
     val pulse = rememberInfiniteTransition(label = "dot")
-    val alpha by pulse.animateFloat(0.5f, 1f, infiniteRepeatable(tween(1200), RepeatMode.Reverse), label = "dotPulse")
+    val alpha = pulse.animateFloat(0.5f, 1f, infiniteRepeatable(tween(1200), RepeatMode.Reverse), label = "dotPulse")
     Box(
         modifier = Modifier
             .size(10.dp)
-            .background(color.copy(alpha), CircleShape)
+            .drawBehind { drawCircle(color.copy(alpha.value)) }
     )
 }
 
@@ -1424,20 +1445,23 @@ private fun GlowButton(
 @Composable
 private fun SignalWaveIcon(active: Boolean, color: Color, modifier: Modifier = Modifier) {
     val transition = rememberInfiniteTransition(label = "wave")
-    val phase by transition.animateFloat(
+    val phaseState = transition.animateFloat(
         0f, (2 * PI).toFloat(),
         infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart),
         label = "wavePhase"
     )
 
+    val path = remember { androidx.compose.ui.graphics.Path() }
+
     Canvas(modifier = modifier) {
+        val phase = phaseState.value
         val w = size.width
         val h = size.height
         val centerY = h / 2
         val amplitude = if (active) h * 0.25f else h * 0.08f
         val lineColor = if (active) color else color.copy(0.35f)
 
-        val path = androidx.compose.ui.graphics.Path()
+        path.rewind()
         for (x in 0..w.toInt() step 2) {
             val y = centerY + amplitude * sin((x / w).toDouble() * 2.0 * PI + phase.toDouble()).toFloat()
             if (x == 0) path.moveTo(x.toFloat(), y) else path.lineTo(x.toFloat(), y)
