@@ -63,11 +63,9 @@ data class AppState(
     val fccDetail: String = "",
     val regionReadback: String = "",
     val appliedVia: String = "",
-    val deepFallback: Boolean = true,
     // 4G: last link-mode reading from the radio
     val fourGLinkMode: String = "",
-    val aircraftFirmware: String = "",
-    val aircraftModelHint: String = ""
+    val aircraftFirmware: String = ""
 )
 
 /**
@@ -83,28 +81,14 @@ data class AppState(
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val APP_VERSION = "1.6.0"
+        const val APP_VERSION = "1.6.1"
 
         /**
-         * Aircraft model codes *hinted* to support the DJI Cellular Dongle 2 / 4G.
-         *
-         * This is ADVISORY ONLY — it is not a hard gate. Two reasons:
-         *  1. It cannot be applied reliably. probeSerial() usually returns the
-         *     full 1581… factory serial, which does not contain a W[AM]xxx model
-         *     code at all, so there is nothing here to match against.
-         *  2. The codes themselves are uncertain. Public sources disagree on what
-         *     wa233/wa234 map to, and DJI ships the Cellular Dongle 2 for the
-         *     Mini 4 Pro (wa140) with a mounting kit — contrary to the old
-         *     assumption that the Mini series has no cellular option.
-         *     Source: DJI Cellular Dongle 2 listed compatibility — Air 3,
-         *     Air 3S, Mini 4 Pro, Matrice 4T, Matrice 4E.
-         *
-         * The authoritative "can this aircraft do 4G" signal is
-         * DumlTransport.is4gDonglePresent(): if the /duss/mb/0x205 socket is
-         * connectable, a cellular module is attached. That is what actually
-         * gates activation. This set only lets us log a helpful note.
+         * How long a user action waits for a background keepalive write to
+         * finish before reporting "busy". A keepalive write holds the lock for
+         * about 100 ms, so this never blocks noticeably.
          */
-        private val MODELS_WITH_4G = setOf("wa341", "wa233", "wa234", "wm630", "wa140")
+        private const val USER_LOCK_WAIT_MS = 600L
 
         /** How long the diagnostic waits for each frame's ACK. */
         private const val DIAGNOSTIC_ACK_WINDOW_MS = 400
@@ -150,19 +134,28 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /** Claims the shared hardware lock for one operation. Returns false if another (including the keepalive service) is already running. */
-    private fun beginHardwareOp(): Boolean = HardwareLock.tryBegin()
+    private fun beginHardwareOp(): Boolean = HardwareLock.tryBeginWithin(USER_LOCK_WAIT_MS)
 
     /** Releases the shared hardware lock. Must run in a finally block covering every exit path. */
     private fun endHardwareOp() = HardwareLock.end()
 
+    /**
+     * One-time start-up. MainActivity calls this from every onCreate(), and an
+     * Activity is re-created on many config changes, so the guard matters:
+     * without it every re-creation re-ran auto-FCC (re-sending the FCC frames
+     * and re-launching DJI Fly, which shows up as the screen flashing).
+     */
+    private var initialized = false
+
     fun init() {
+        if (initialized) return
+        initialized = true
         val model = try { Build.DEVICE } catch (_: Exception) { "unknown" }
         val autoEnabled = prefs.getBoolean("auto_fcc", false)
-        val deepFallback = prefs.getBoolean("deep_fallback", true)
         // Sync the keepalive toggle with the persistent flag so the UI is
         // correct after a process restart (e.g. low-memory kill + sticky restart).
         val keepaliveRunning = FccKeepaliveService.isRunningFlagSet(app)
-        update { copy(controllerModel = model, status = "disconnected", autoFcc = autoEnabled, isKeepaliveRunning = keepaliveRunning, deepFallback = deepFallback) }
+        update { copy(controllerModel = model, status = "disconnected", autoFcc = autoEnabled, isKeepaliveRunning = keepaliveRunning) }
 
         if (autoEnabled) {
             log("Auto-FCC enabled — connecting and applying...")
@@ -179,13 +172,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * connect to the controller and apply FCC mode every time it launches.
      * The setting is saved to SharedPreferences and persists across restarts.
      */
-    /** Toggles whether an unverified region switch escalates to the full frame set. */
-    fun setDeepFallback(enabled: Boolean) {
-        prefs.edit().putBoolean("deep_fallback", enabled).apply()
-        update { copy(deepFallback = enabled) }
-        log(if (enabled) "Full frame set will be sent when the region switch cannot be confirmed" else "Full frame set fallback disabled — only the short region switch is sent")
-    }
-
     fun toggleAutoFcc() {
         val newValue = !_state.value.autoFcc
         prefs.edit().putBoolean("auto_fcc", newValue).apply()
@@ -200,8 +186,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      */
     private fun autoConnectAndApply() {
         runOnIO {
-            // Wait briefly for an in-flight tick rather than aborting: a 2 s
-            // keepalive tick would otherwise make auto-FCC flaky on relaunch.
+            // Wait briefly for an in-flight keepalive write rather than
+            // aborting, which would make auto-FCC flaky on relaunch.
             if (!HardwareLock.tryBeginWithin(2500)) {
                 log("Auto-FCC skipped — another hardware operation is already running")
                 return@runOnIO
@@ -242,10 +228,10 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 update { copy(status = "applying", isBusy = true, busyProgress = 0f, message = "Applying FCC mode...") }
                 log("Auto-FCC: applying FCC mode...")
 
-                val result = applyRegion(Region.FCC, allowDeep = _state.value.deepFallback)
+                val result = applyRegion(Region.FCC)
                 publishApplyResult(result)
 
-                if (result.effective.verdict.outcome != ApplyOutcome.FAILED) {
+                if (result.verdict.outcome != ApplyOutcome.FAILED) {
                     delay(500)
                     update { copy(isKeepaliveRunning = true) }
                     FccKeepaliveService.start(app)
@@ -345,12 +331,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     // --- FCC ---
 
     /**
-     * Switches the radio to the FCC region descriptor.
-     *
-     * The short region switch runs first: five frames that write the region
-     * and nothing else. When the radio cannot confirm the result, the full
-     * frame set is sent as a fallback (unless the user turned that off), which
-     * is what older builds sent unconditionally.
+     * Switches the radio to FCC mode with the 18-frame FCC profile over the
+     * DUML proxy — the same frames and timing v1.5.0–v1.5.5 used.
      */
     fun enableFcc() {
         if (!beginHardwareOp()) {
@@ -362,7 +344,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         runOnIO {
             try {
-                val result = applyRegion(Region.FCC, allowDeep = _state.value.deepFallback)
+                val result = applyRegion(Region.FCC)
                 publishApplyResult(result)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -389,7 +371,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         runOnIO {
             try {
-                val result = applyRegion(Region.CE, allowDeep = false)
+                val result = applyRegion(Region.CE)
                 publishApplyResult(result, restored = true)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -403,120 +385,51 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * One region switch plus its verification.
+     * One region switch plus a best-effort readback.
      *
-     * @param requested   region to write
-     * @param allowDeep   try the full frame set when the short one does not verify
+     * FCC always sends the full FCC profile; CE sends the restore
+     * profile. Nothing is skipped based on a readback or firmware guess: the
+     * readback only upgrades the reported result to "verified".
      */
-    private fun applyRegion(requested: Region, allowDeep: Boolean): ApplyProgress {
-        val quickName = if (requested == Region.CE) "ce_restore.json" else "fcc.json"
-        val applier = RegionApplier(transport, _state.value.controllerModel)
-        val quick = Profiles.load(app, quickName)
-        val aircraftHint = currentAircraftHint()
-        val aircraftFirmware = queryFirmware(dst = 3) ?: _state.value.aircraftFirmware
-        if (aircraftFirmware.isNotEmpty()) {
-            update {
-                copy(
-                    aircraftFirmware = aircraftFirmware,
-                    aircraftModelHint = aircraftHint
-                )
-            }
+    private fun applyRegion(requested: Region): RegionApplier.Result {
+        val profileName = if (requested == Region.CE) "ce_restore.json" else "fcc.json"
+        val profile = Profiles.load(app, profileName)
+        log("Sending ${profile.frames.size} frames × ${profile.rounds} rounds ($profileName)")
+        val result = RegionApplier(transport).apply(profile, requested) { progress ->
+            update { copy(busyProgress = progress) }
         }
-        if (FirmwarePolicy.isNewerCommandExchange(aircraftHint, aircraftFirmware)) {
-            log(FirmwarePolicy.newerFirmwareMessage(aircraftHint, aircraftFirmware))
-        }
-
-        log("Writing region: ${quick.frames.size} frames × ${quick.rounds} rounds (${quickName})")
-        val quickResult = applier.apply(quick, requested) { progress -> update { copy(busyProgress = progress * if (allowDeep) 0.6f else 1f) } }
-        logApplyStep("short switch", quickResult)
-
-        val shouldDeepFallback = FirmwarePolicy.shouldRetryAlternateTransport(
-            aircraftText = aircraftHint,
-            firmwareText = aircraftFirmware,
-            firstWritesOk = quickResult.writesOk,
-            firstReadback = quickResult.readback,
-            firstAcked = quickResult.acked
-        )
-        if (
-            quickResult.verdict.outcome == ApplyOutcome.VERIFIED ||
-            !allowDeep ||
-            requested == Region.CE ||
-            !shouldDeepFallback
-        ) {
-            return ApplyProgress(quickResult, deep = null)
-        }
-
-        val deep = Profiles.load(app, "fcc_deep.json")
-        log("Short switch not confirmed (${quickResult.verdict.detail}) — sending the full frame set")
-        val deepResult = applier.apply(deep, requested) { progress ->
-            update { copy(busyProgress = 0.6f + progress * 0.4f) }
-        }
-        logApplyStep("full frame set", deepResult)
-        return ApplyProgress(quickResult, deepResult)
-    }
-
-    private data class ApplyProgress(val quick: RegionApplier.Result, val deep: RegionApplier.Result?) {
-        /** The result the user is told about: the deepest attempt that verified, else the last one. */
-        val effective: RegionApplier.Result
-            get() = deep?.takeIf { it.verdict.outcome == ApplyOutcome.VERIFIED } ?: deep ?: quick
-    }
-
-    private fun logApplyStep(label: String, result: RegionApplier.Result) {
-        val path = if (result.path == RegionApplier.Path.WLM) "wireless-link" else "DUML proxy"
-        val ack = when {
-            result.path == RegionApplier.Path.WLM -> "no acknowledgement channel"
-            result.rejected > 0 -> "${result.rejected} rejected, ${result.acked} accepted"
-            result.acked > 0 -> "${result.acked} accepted"
-            else -> "no acknowledgement"
-        }
-        log("$label via $path — $ack; ${result.verdict.detail}")
+        update { copy(lastAckSummary = result.report.summary()) }
+        log("${result.report.summary()} — ${result.verdict.detail}")
+        result.readback?.let { log("Region readback: $it") }
+        return result
     }
 
     /** Publishes the final state for a region switch. */
-    private fun publishApplyResult(progress: ApplyProgress, restored: Boolean = false) {
-        val effective = progress.effective
-        val outcome = effective.verdict.outcome
-        val path = if (effective.path == RegionApplier.Path.WLM) "wireless-link" else "DUML proxy"
-        val summary = buildString {
-            append(effective.verdict.detail)
-            if (progress.deep != null && progress.deep !== effective) {
-                append(" — full frame set: ")
-                append(progress.deep.verdict.detail)
-            }
-        }
-        val baseMessage = when (outcome) {
-            ApplyOutcome.VERIFIED -> if (restored) "CE region restored — $summary" else summary
-            ApplyOutcome.SENT -> "Region switch sent, not confirmed — $summary"
-            ApplyOutcome.MISMATCH -> "Region not changed — $summary"
-            ApplyOutcome.FAILED -> "Region switch failed — $summary"
-        }
-        val newerNote = if (
-            outcome != ApplyOutcome.VERIFIED &&
-            FirmwarePolicy.isNewerCommandExchange(
-                _state.value.aircraftModelHint,
-                _state.value.aircraftFirmware
-            )
-        ) {
-            " " + FirmwarePolicy.newerFirmwareMessage(
-                _state.value.aircraftModelHint,
-                _state.value.aircraftFirmware
-            )
+    private fun publishApplyResult(result: RegionApplier.Result, restored: Boolean = false) {
+        val outcome = result.verdict.outcome
+        val target = if (restored) "CE" else "FCC"
+        val message = when (outcome) {
+            ApplyOutcome.VERIFIED -> "$target mode active — ${result.verdict.detail}"
+            ApplyOutcome.SENT -> "$target frames sent — ${result.verdict.detail}"
+            ApplyOutcome.MISMATCH -> "$target frames sent, but ${result.verdict.detail}"
+            ApplyOutcome.FAILED -> "$target switch failed — ${result.verdict.detail}"
+        } + if (restored && outcome != ApplyOutcome.FAILED) {
+            ". If DJI Fly still shows FCC, restart the aircraft and the controller."
         } else {
             ""
         }
-        val message = baseMessage + newerNote
         update {
             copy(
                 status = if (restored || outcome == ApplyOutcome.FAILED) "connected" else "fcc_enabled",
                 message = message,
                 isFccEnabled = !restored && outcome != ApplyOutcome.FAILED,
                 isBusy = false,
-                busyProgress = 1f,
+                busyProgress = if (outcome == ApplyOutcome.FAILED) 0f else 1f,
                 isConnected = true,
                 fccOutcome = outcome.name.lowercase(),
-                fccDetail = summary,
-                regionReadback = effective.readback.orEmpty(),
-                appliedVia = path
+                fccDetail = result.verdict.detail,
+                regionReadback = result.readback.orEmpty(),
+                appliedVia = "DUML proxy"
             )
         }
         log(message)
@@ -537,7 +450,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         }
         update { copy(isKeepaliveRunning = true) }
         FccKeepaliveService.start(app)
-        log("Started FCC keepalive — re-applying every 2s to prevent CE reset")
+        log("Started FCC keepalive — checks the region every ${KeepalivePolicy.TICK_MS / 1000}s and re-applies it if it drops to CE")
     }
 
     /** Stops the keepalive foreground service. */
@@ -602,117 +515,39 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     // --- 4G ---
 
     /**
-     * Sends the 128-frame 4G activation profile.
-     * The aircraft serial is embedded in each frame's payload at runtime.
-     * 4G frames are sent via Unix domain socket (/duss/mb/0x205), not TCP.
+     * Reads the radio's link mode (SDR / transitioning / HYBRID) without
+     * writing anything to the aircraft.
      *
-     * The socket does not respond, so this can only confirm the frames were
-     * written — never confirm the aircraft actually activated 4G. There is
-     * no "off" action: no send-only command exists to reliably deactivate it.
-     *
-     * Guards (fail fast on the common failure modes, but do not over-block):
-     * 1. Aircraft serial must be present — it is embedded in every 4G payload.
-     *    We do not reject on a specific length: the probe may return either the
-     *    full 1581… factory serial or a short W[AM]xxx model code, and both are
-     *    valid inputs to the profile builder.
-     * 2. The 4G dongle must be present — this is the AUTHORITATIVE gate. If the
-     *    abstract socket `/duss/mb/0x205` is not connectable, no cellular module
-     *    is attached and no frame can succeed, so we stop before writing 128.
-     * 3. Model code is only an advisory note. A full 1581… serial carries no
-     *    model code to check, and the code list is not reliable enough to block
-     *    on (DJI ships the Cellular Dongle 2 for the Mini 4 Pro too). If the
-     *    dongle is attached, we proceed regardless of model.
+     * Earlier builds had a "4G activation" button that wrote the same payload
+     * to all 128 command IDs of the wireless-link command set (51:00–51:7F).
+     * Those IDs include link-mode switching, routing and test commands, it
+     * was never confirmed to activate 4G on any hardware, and it is not safe
+     * to fire blindly at a powered aircraft, so it was removed. 4G is turned
+     * on from DJI Fly; this only reports the state.
      */
-    fun send4gActivationFrames() = send4g(activate = true)
-
-    /**
-     * Sends the same 4G frames with the activation flag cleared, which is the
-     * only off path this protocol offers. Whether the module honors it is
-     * confirmed (or not) by the same link-mode read used for activation.
-     */
-    fun stop4gActivationFrames() = send4g(activate = false)
-
-    private fun send4g(activate: Boolean) {
-        if (!beginHardwareOp()) {
-            log("Hardware busy — please wait for the current operation to finish.")
-            return
-        }
-        update { copy(is4gBusy = true, busyProgress = 0f, fourGMessage = "") }
-        log(if (activate) "Sending 4G activation frames..." else "Sending 4G deactivation frames...")
-
+    fun check4gLink() {
+        if (_state.value.is4gBusy) return
+        update { copy(is4gBusy = true, fourGMessage = "") }
         runOnIO {
             try {
-                val serial = getOrProbeSerial()
-
-                // Guard 1: we need *some* serial to embed in the payload.
-                if (serial.isEmpty()) {
-                    update {
-                        copy(is4gBusy = false, fourGMessage = "4G needs the aircraft connected. Power on the drone, link it, and tap Connect first.")
-                    }
-                    log("4G ${if (activate) "activation" else "deactivation"} failed — no aircraft serial detected; power on the drone and tap Connect first")
-                    return@runOnIO
-                }
-
-                // Advisory only: pull a W[AM]xxx model code from anywhere in the
-                // serial (a full 1581… serial won't contain one). Never blocks —
-                // the dongle probe below is the real gate.
-                val modelHint = Regex("[wW][aAmM][0-9]{3}").find(serial)?.value?.lowercase()
-                if (modelHint != null && modelHint !in MODELS_WITH_4G) {
-                    log("Note: model '$modelHint' isn't in the known-4G list, but a dongle check follows — trying anyway.")
-                }
-
-                // Guard 2 (authoritative): dongle pre-check. If the endpoint
-                // isn't connectable, no cellular module is attached — stop
-                // before writing 128 frames that cannot succeed.
-                if (!transport.is4gDonglePresent()) {
-                    update {
-                        copy(is4gBusy = false, fourGMessage = "4G dongle not detected. Connect a DJI Cellular Dongle 2 to the aircraft (Mini 4 Pro also needs its 4G mounting kit) and try again.")
-                    }
-                    log("4G ${if (activate) "activation" else "deactivation"} aborted — /duss/mb/0x205 not connectable (no dongle?)")
-                    return@runOnIO
-                }
-
-                val before = WlmProbe.read()
-                log("Link mode before: ${ApplyPolicy.describeLinkMode(before)}")
-
-                val profile = Profiles.load4g(app, serial, activate)
-                log("Loaded 4G profile: ${profile.frames.size} frames (serial: $serial, model: ${modelHint ?: "unknown"})")
-
-                val success = transport.sendFramesWlm(
-                    frames = profile.frames,
-                    interFrameDelayMs = profile.interFrameDelay,
-                    rounds = profile.rounds
-                ) { progress -> update { copy(busyProgress = progress) } }
-
-                if (!success) {
-                    update { copy(is4gBusy = false, fourGMessage = "4G apply failed — is the 4G dongle connected?") }
-                    log("4G ${if (activate) "activation" else "deactivation"} failed — at least one frame write failed")
-                    return@runOnIO
-                }
-
-                // Give the module a moment to settle before asking for the mode.
-                delay(1200)
-                val after = WlmProbe.read()
-                val mode = ApplyPolicy.describeLinkMode(after)
-                log("Link mode after: $mode")
-
+                val dongle = transport.is4gDonglePresent()
+                val mode = WlmProbe.read()
+                val text = ApplyPolicy.describeLinkMode(mode)
                 val message = when {
-                    after == WlmProbe.LinkMode.HYBRID && activate -> "4G link is up — the radio reports HYBRID."
-                    after == WlmProbe.LinkMode.SDR && !activate -> "4G link is down — the radio reports SDR."
-                    after == WlmProbe.LinkMode.UNKNOWN ->
-                        "Frames written. The radio did not report its link mode, so check the 4G indicator on the aircraft."
-                    activate -> "Frames written, but the radio still reports ${mode.removePrefix("No 4G link ").removePrefix("4G link ")}."
-                    else -> "Off frames written, but the radio still reports $mode."
+                    mode == WlmProbe.LinkMode.HYBRID -> "4G link is up — the radio reports HYBRID."
+                    !dongle && mode == WlmProbe.LinkMode.UNKNOWN ->
+                        "No 4G module endpoint found on this controller, and the radio did not report a link mode."
+                    mode == WlmProbe.LinkMode.UNKNOWN -> "The radio did not report its link mode."
+                    else -> "$text. Turn on Enhanced Transmission (4G) in DJI Fly."
                 }
-                update { copy(is4gBusy = false, busyProgress = 0f, fourGMessage = message, fourGLinkMode = mode) }
-                log("4G ${if (activate) "activation" else "deactivation"}: $message")
+                update { copy(is4gBusy = false, fourGLinkMode = text, fourGMessage = message) }
+                log("4G link check: $text (4G endpoint ${if (dongle) "present" else "not found"})")
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                log("4G error: ${e.message}")
-                update { copy(is4gBusy = false, fourGMessage = "4G error: ${e.message}") }
-            } finally {
-                endHardwareOp()
+            } catch (e: Throwable) {
+                // Throwable, not Exception: a missing socket API on an old
+                // Android build throws an Error that would otherwise crash.
+                update { copy(is4gBusy = false, fourGMessage = "4G check error: ${e.message}") }
             }
         }
     }
@@ -885,27 +720,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     ?.substringBefore(" |")
                     ?.trim()
                     .orEmpty()
-                val aircraftHintForDiagnostic = currentAircraftHint()
                 if (aircraftFirmwareFromDiagnostic.isNotEmpty()) {
-                    update {
-                        copy(
-                            aircraftFirmware = aircraftFirmwareFromDiagnostic,
-                            aircraftModelHint = aircraftHintForDiagnostic
-                        )
-                    }
-                }
-                val newerExchangeNote = if (
-                    FirmwarePolicy.isNewerCommandExchange(
-                        aircraftHintForDiagnostic,
-                        aircraftFirmwareFromDiagnostic
-                    )
-                ) {
-                    FirmwarePolicy.newerFirmwareMessage(
-                        aircraftHintForDiagnostic,
-                        aircraftFirmwareFromDiagnostic
-                    )
-                } else {
-                    ""
+                    update { copy(aircraftFirmware = aircraftFirmwareFromDiagnostic) }
                 }
                 val regionBefore = transport.readRegion()?.let { "Region before: $it" } ?: "Region before: no response"
                 val linkMode = ApplyPolicy.describeLinkMode(WlmProbe.read())
@@ -934,8 +750,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                         } else {
                             regionBefore.substringAfter(": ") + " → " + regionAfter.substringAfter(": ")
                         },
-                        "4G link mode" to linkMode,
-                        "Newer command exchange" to newerExchangeNote.ifEmpty { "not detected" }
+                        "4G link mode" to linkMode
                     ),
                     report = report
                 )
@@ -991,7 +806,10 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         // consume the rate-limit window, so the user can retry immediately.
         val lastCheck = prefs.getLong("last_update_check", 0)
         val now = System.currentTimeMillis()
-        if (!force && lastCheck > 0 && now - lastCheck in 0 until 60 * 60 * 1000) {
+        // Only skip when this process already holds the result: after a
+        // relaunch the ViewModel is new and has nothing to show, and skipping
+        // would display "Could not check for updates" instead of the update.
+        if (!force && _state.value.updateInfo != null && lastCheck > 0 && now - lastCheck in 0 until 60 * 60 * 1000) {
             update { copy(isCheckingUpdate = false, updateChecked = true) }
             return
         }
@@ -1058,17 +876,21 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     fun downloadUpdate() {
         val info = _state.value.updateInfo ?: return
         if (_state.value.isDownloadingUpdate) return
-        // Check install permission BEFORE downloading so the user can grant
-        // it first, then come back and tap Download again.
-        if (!ensureInstallPermission()) {
-            return
-        }
+        // The install permission is requested at install time, not here: on
+        // controllers that hide the "Install unknown apps" page, gating the
+        // download on it meant the update could never even be downloaded.
         update { copy(isDownloadingUpdate = true, updateDownloadProgress = 0f, isUpdateDownloaded = false) }
         log("Downloading update v${info.version}...")
 
         runOnIO {
+            var lastShown = -1
             val file = UpdateChecker.downloadApk(app, info) { progress ->
-                update { copy(updateDownloadProgress = progress) }
+                // One UI update per percent, not one per 8 KB chunk.
+                val pct = (progress * 100).toInt()
+                if (pct != lastShown) {
+                    lastShown = pct
+                    update { copy(updateDownloadProgress = progress) }
+                }
             }
 
             if (file == null) {
@@ -1111,23 +933,11 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 // On Android 8+ the user must grant "Install unknown apps"
                 // per-app. The RC2 may hide this Settings page — if so, the
                 // user needs to install via SD card + FileManager instead.
+                // Without "Install unknown apps" the system installer shows its
+                // own prompt with a Settings shortcut, so launch it anyway rather
+                // than stopping here (some controllers hide that Settings page).
                 if (android.os.Build.VERSION.SDK_INT >= 26 && !pm.canRequestPackageInstalls()) {
-                    log("Install blocked — FreeFCC needs 'Install unknown apps' permission.")
-                    log("Opening Settings to grant it. If the Settings page doesn't appear,")
-                    log("install the update via SD card + FileManager instead.")
-                    val settingsIntent = android.content.Intent(
-                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES
-                    ).apply {
-                        data = android.net.Uri.parse("package:${app.packageName}")
-                        flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                    }
-                    try {
-                        app.startActivity(settingsIntent)
-                    } catch (_: Exception) {
-                        log("Settings page unavailable — install via SD card + FileManager.")
-                    }
-                    update { copy(isBusy = false, message = "Grant install permission in Settings, then tap Install again. Or install via SD card.") }
-                    return@runOnIO
+                    log("FreeFCC does not have 'Install unknown apps' yet — the installer will ask for it. If it cannot, install the APK from an SD card with a file manager.")
                 }
 
                 // Copy the APK to a location the installer can access.
@@ -1211,43 +1021,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Resolves the aircraft serial for 4G, in priority order:
-     *   1. A manually-entered serial (always wins).
-     *   2. The serial from this session / a previous session (cache).
-     *   3. An active version/serial query to the aircraft.
-     *   4. A longer passive telemetry listen.
-     * The first non-empty result is cached in SharedPreferences.
-     */
-    private fun getOrProbeSerial(): String {
-        // 1. Manual serial takes priority — trust exactly what the user typed,
-        //    whatever the format (do NOT re-validate; they entered it on purpose).
-        val manual = prefs.getString("manual_aircraft_sn", "").orEmpty()
-        if (manual.isNotEmpty()) {
-            update { copy(aircraftSerial = manual) }
-            return manual
-        }
-
-        // 2. Cached from this or a previous session.
-        var serial = _state.value.aircraftSerial
-        if (serial.isEmpty()) serial = prefs.getString("aircraft_serial", "").orEmpty()
-        if (serial.isNotEmpty()) {
-            update { copy(aircraftSerial = serial) }
-            return serial
-        }
-
-        // 3. Active query, then 4. longer passive listen.
-        log("Reading aircraft serial...")
-        serial = transport.probeSerialActive(800)
-        if (serial.isEmpty()) serial = transport.probeSerial(5000)
-        if (serial.isNotEmpty()) {
-            update { copy(aircraftSerial = serial) }
-            prefs.edit().putString("aircraft_serial", serial).apply()
-            log("Aircraft serial: $serial (cached)")
-        }
-        return serial
-    }
-
-    /**
      * Parses a DUML VersionInquiry response payload into a human-readable string.
      *
      * Response layout (from dji-firmware-tools DJIPayload_General_VersionInquiryRe):
@@ -1289,38 +1062,16 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                ((data[offset + 3].toLong() and 0xFF) shl 24)
     }
 
-    /** Formats a DJI firmware version uint32 as major.minor.patch.build. */
-    private fun formatVersion(version: Long): String {
-        val major = (version shr 24) and 0xFF
-        val minor = (version shr 16) and 0xFF
-        val patch = (version shr 8) and 0xFF
-        val build = version and 0xFF
-        return "$major.$minor.$patch.$build"
-    }
+    /**
+     * Formats a DJI firmware version uint32 the way DJI prints it:
+     * AA.BB.CCDD, e.g. 0x01000900 -> "01.00.0900".
+     */
+    private fun formatVersion(version: Long): String =
+        DiagnosticReport.formatDjiVersion(version)
 
     /** Extracts the normalized firmware version from a VersionInquiry payload. */
     private fun firmwareVersionFrom(payload: ByteArray): String? =
         if (payload.size >= 26) formatVersion(readUInt32LE(payload, 22)) else null
-
-    /** Queries one destination and returns its normalized firmware, if answered. */
-    private fun queryFirmware(dst: Int, readWindowMs: Int = 500): String? {
-        val frame = try {
-            DumlBuilder().buildFrame(
-                DumlFrame(sender = 130, cmdType = 32, cmdSet = 0, cmdId = 1, dst = dst, payload = ByteArray(0))
-            )
-        } catch (_: IllegalArgumentException) {
-            return null
-        }
-        val payload = transport.sendAndReceive(frame, readWindowMs) ?: return null
-        return firmwareVersionFrom(payload)
-    }
-
-    /** Best-effort aircraft model hint from the cached/probed serial or firmware text. */
-    private fun currentAircraftHint(): String {
-        val serial = _state.value.aircraftSerial
-        val modelCode = Regex("[Ww][AaMm][0-9]{3}").find(serial)?.value
-        return listOfNotNull(modelCode, serial).joinToString(" ")
-    }
 
     /** Atomically updates the state via a copy() block. */
     private fun update(block: AppState.() -> AppState) {

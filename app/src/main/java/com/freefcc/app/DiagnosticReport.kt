@@ -53,6 +53,18 @@ object DiagnosticReport {
         else -> serial.take(4) + "*".repeat(serial.length - 6) + serial.takeLast(2)
     }
 
+    /**
+     * Formats a DJI firmware version uint32 the way DJI prints it in DJI Fly
+     * and release notes: AA.BB.CCDD, e.g. 0x01000900 -> "01.00.0900".
+     */
+    fun formatDjiVersion(version: Long): String {
+        val a = (version shr 24) and 0xFF
+        val b = (version shr 16) and 0xFF
+        val c = (version shr 8) and 0xFF
+        val d = version and 0xFF
+        return String.format(java.util.Locale.US, "%02d.%02d.%02d%02d", a, b, c, d)
+    }
+
     /** Hex dump of up to [max] bytes; "…" marks truncation. */
     fun toHex(bytes: ByteArray, max: Int): String {
         if (bytes.isEmpty()) return ""

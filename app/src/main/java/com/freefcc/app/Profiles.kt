@@ -73,52 +73,6 @@ object Profiles {
         return Profile(sender, cmdType, rounds, interFrame, interRound, readWindow, needsResponse, port, frames)
     }
 
-    /**
-     * Builds the 4G profile at runtime. Unlike static profiles, 4G frames
-     * include the aircraft serial in each payload, and the last byte of the
-     * payload prefix is the activation flag (`01` on, `00` off).
-     */
-    fun load4g(context: Context, aircraftSerial: String, activate: Boolean = true): Profile {
-        val json = readAsset(context, "profiles/4g.json")
-        val obj = JSONObject(json)
-
-        val sender = obj.getInt("sender")
-        val cmdType = obj.getInt("cmd_type")
-        val rounds = obj.getInt("rounds")
-        val interFrame = obj.optLong("inter_frame_delay_ms", 10)
-        val interRound = obj.optLong("inter_round_delay_ms", 0)
-        val readWindow = obj.optInt("read_window_ms", 80)
-
-        val frameCount = obj.getInt("frame_count")
-        val cmdSet = obj.getInt("cmd_set")
-        val cmdIdStart = obj.getInt("cmd_id_start")
-        val dst = obj.getInt("dst")
-        val prefix = hexToBytes(obj.getString("payload_prefix_hex")).also {
-            if (it.isNotEmpty()) it[it.size - 1] = if (activate) 0x01 else 0x00
-        }
-
-        // Build the payload: prefix + ASCII serial
-        val serialBytes = aircraftSerial.toByteArray(Charsets.US_ASCII)
-        val payload = ByteArray(prefix.size + serialBytes.size)
-        System.arraycopy(prefix, 0, payload, 0, prefix.size)
-        System.arraycopy(serialBytes, 0, payload, prefix.size, serialBytes.size)
-
-        // Generate all 128 frames
-        val builder = DumlBuilder()
-        val frames = (0 until frameCount).map { i ->
-            builder.buildFrame(DumlFrame(
-                sender = sender,
-                cmdType = cmdType,
-                cmdSet = cmdSet,
-                cmdId = cmdIdStart + i,
-                dst = dst,
-                payload = payload
-            ))
-        }
-
-        return Profile(sender, cmdType, rounds, interFrame, interRound, readWindow, false, 40009, frames)
-    }
-
     // --- Helpers ---
 
     private fun readAsset(context: Context, path: String): String =

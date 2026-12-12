@@ -14,7 +14,12 @@ enum class ApplyOutcome {
     /** The radio reported the requested region after the write. */
     VERIFIED,
 
-    /** Frames were written and acknowledged, but nothing could be read back. */
+    /**
+     * Every frame was written to the controller, but the region could not be
+     * read back. This is the normal success result: most controllers do not
+     * answer the region query, and it is exactly what v1.5.x reported as
+     * "FCC enabled".
+     */
     SENT,
 
     /** Frames were written, but the readback still shows the other region. */
@@ -52,7 +57,7 @@ object ApplyPolicy {
         "CN", "TW", "HK", "SG", "MY", "TH", "VN", "ID", "PH", "IN", "PK", "BD",
         "LK", "NP", "ZA", "NG", "KE", "EG", "MA", "DZ", "TN", "IL", "AE", "SA",
         "QA", "KW", "OM", "JO", "LB", "TR", "RU", "UA", "KZ", "UZ", "AZ", "GE",
-        "AU", "NZ", "US", "USA", "CA", "MX", "BR", "AR", "CL", "CO", "PE", "JP", "KR",
+        "USA"
     )
 
     internal fun isSupportedRegionCode(code: String): Boolean =
@@ -92,27 +97,14 @@ object ApplyPolicy {
             }
         }
         return when {
-            rejected > 0 -> ApplyVerdict(ApplyOutcome.SENT, "$rejected frame(s) rejected, region not readable")
-            acked > 0 -> ApplyVerdict(ApplyOutcome.SENT, "frames accepted, region not readable")
-            else -> ApplyVerdict(ApplyOutcome.SENT, "frames written, nothing acknowledged, region not readable")
+            rejected > 0 -> ApplyVerdict(ApplyOutcome.SENT, "all frames written, $rejected rejected by the target")
+            acked > 0 -> ApplyVerdict(ApplyOutcome.SENT, "all frames written, $acked acknowledged")
+            else -> ApplyVerdict(ApplyOutcome.SENT, "all frames written")
         }
     }
 
     fun isEurope(regionCode: String): Boolean =
         regionCode.trim().uppercase() in CE_REGION_CODES
-
-    /**
-     * Controllers that reach the radio through the DUML proxy on TCP; every
-     * other device is tried through the wireless-link datagram endpoint first.
-     * A wrong guess costs one fallback attempt, never a failed apply.
-     */
-    fun regionPathFor(device: String): RegionApplier.Path =
-        if (device.equals("rm510", true) || device.equals("rm700", true)) {
-            RegionApplier.Path.TCP
-        } else {
-            RegionApplier.Path.WLM
-        }
-
 
     private fun isSupportedParsedCode(code: String): Boolean =
         code.length in 2..8 && code in SUPPORTED_REGION_CODES

@@ -325,7 +325,7 @@ class DumlTransport {
      * matching the DJI proxy contract) with aggressive ACK handling: the ACK
      * read uses the shortest timeout that still reliably drains the proxy
      * response, and the post-ACK settle delay is minimal. This gives a fast
-     * apply (e.g. a 21-frame, 2-round FCC unlock completes in ~6s on a healthy
+     * apply (e.g. an 18-frame, 2-round FCC switch completes in a few seconds on a healthy
      * RC link, vs ~12s with the old generous timeouts).
      *
      * @param onProgress Called with a 0..1 float as frames are sent
@@ -377,7 +377,7 @@ class DumlTransport {
 
         // Attempt every frame regardless of earlier failures, but only report
         // success if every single write succeeded — a partial send is a failed
-        // apply, not a success. Matches sendFramesWlm() in this file.
+        // apply, not a success.
         val results = mutableListOf<Boolean>()
         val acks = mutableListOf<FrameAck>()
         val totalSends = frames.size * rounds
@@ -415,48 +415,14 @@ class DumlTransport {
      * Sends a single frame and returns the raw response payload.
      * Used for request/response commands like version inquiry.
      *
-     * The response is a full DUML frame (0x55 header + payload + CRC).
-     * This method extracts and returns just the payload bytes.
+     * The proxy interleaves unrelated telemetry with the answer, so this
+     * scans everything received in the window for the frame that actually
+     * answers [frame] (see [sendAndAwaitResponse]) and returns its payload.
      *
      * @return response payload, or null if no response was received
      */
-    fun sendAndReceive(frame: ByteArray, readWindowMs: Int = 500, port: Int = PORT): ByteArray? {
-        var socket: Socket? = null
-        try {
-            val effectivePort = if (port == PORT) findWorkingPort() else port
-            socket = Socket()
-            socket.connect(InetSocketAddress(HOST, effectivePort), CONNECT_TIMEOUT_MS)
-            socket.tcpNoDelay = true
-            socket.soTimeout = readWindowMs
-
-            socket.getOutputStream().apply { write(frame); flush() }
-
-            val input = socket.getInputStream()
-            val header = readBytes(input, 11) ?: return null
-
-            // Guard against a short read returning fewer than 3 bytes —
-            // indexing header[0..2] for magic/length would otherwise throw.
-            if (header.size < 3) return null
-
-            // Verify magic byte before trusting the encoded length enough to read more
-            if (header[0] != 0x55.toByte()) return null
-
-            // Extract total length from bytes 1-2 (11-bit LE) to know how much more to read
-            val totalLength = (header[1].toInt() and 0xFF) or ((header[2].toInt() and 0x03) shl 8)
-            if (totalLength < 13 || totalLength > 1023) return null
-
-            // Read the rest (payload + 2 CRC bytes)
-            val remaining = readBytes(input, totalLength - 11) ?: return null
-            val response = header + remaining
-
-            return DumlBuilder.validateResponse(frame, response)
-
-        } catch (_: IOException) {
-            return null
-        } finally {
-            try { socket?.close() } catch (_: IOException) {}
-        }
-    }
+    fun sendAndReceive(frame: ByteArray, readWindowMs: Int = 500, port: Int = PORT): ByteArray? =
+        sendAndAwaitResponse(frame, readWindowMs, port)
 
     /**
      * Reads the radio's configured region/country code.
@@ -478,10 +444,53 @@ class DumlTransport {
             } catch (_: IllegalArgumentException) {
                 continue
             }
-            val reply = sendAndReceive(frame, readWindowMs) ?: continue
+            val reply = sendAndAwaitResponse(frame, readWindowMs) ?: continue
             ApplyPolicy.parseRegionCode(reply)?.let { return it }
         }
         return null
+    }
+
+    /**
+     * Writes [frame] and keeps reading until the response that answers it
+     * arrives or [windowMs] elapses.
+     *
+     * The proxy also streams unrelated telemetry on the same connection, so
+     * the first frame read back is often not the answer. [sendAndReceive]
+     * only looks at that first frame; this scans everything received with
+     * [DumlBuilder.findResponse] (CRC, sequence, routing and command checks).
+     *
+     * @return the validated response payload, or null if none arrived
+     */
+    fun sendAndAwaitResponse(frame: ByteArray, windowMs: Int = 500, port: Int = PORT): ByteArray? {
+        var socket: Socket? = null
+        try {
+            val effectivePort = if (port == PORT) findWorkingPort() else port
+            socket = Socket()
+            socket.connect(InetSocketAddress(HOST, effectivePort), CONNECT_TIMEOUT_MS)
+            socket.tcpNoDelay = true
+            socket.soTimeout = 60
+            socket.getOutputStream().apply { write(frame); flush() }
+            val input = socket.getInputStream()
+            val acc = ByteArrayOutputStream()
+            val buf = ByteArray(2048)
+            val deadline = System.currentTimeMillis() + windowMs
+            while (System.currentTimeMillis() < deadline && acc.size() < 65536) {
+                try {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n > 0) {
+                        acc.write(buf, 0, n)
+                        DumlBuilder.findResponse(frame, acc.toByteArray())?.let { return it }
+                    }
+                } catch (_: java.net.SocketTimeoutException) { /* read timeout — keep waiting */ }
+                  catch (_: IOException) { break /* connection reset — stop reading */ }
+            }
+            return null
+        } catch (_: IOException) {
+            return null
+        } finally {
+            try { socket?.close() } catch (_: IOException) {}
+        }
     }
 
     /**
@@ -764,6 +773,9 @@ class DumlTransport {
             true
         } catch (_: IOException) {
             false
+        } catch (_: Throwable) {
+            // Missing datagram-socket API on old Android builds.
+            false
         } finally {
             try { socket?.close() } catch (_: IOException) {}
         }
@@ -819,83 +831,16 @@ class DumlTransport {
                         acc.write(buf, 0, n)
                         if (DumlBuilder.findResponse(frame, acc.toByteArray()) != null) break
                     }
-                } catch (_: IOException) { /* read timeout — keep waiting */ }
+                } catch (_: java.net.SocketTimeoutException) { /* read timeout — keep waiting */ }
+                  catch (_: IOException) { break /* connection reset — stop reading */ }
             }
             return true to acc.toByteArray()
         } catch (_: IOException) { return false to EMPTY_BYTES }
         finally { try { socket?.close() } catch (_: IOException) {} }
     }
 
-    /**
-     * Sends a list of frames over the controller's wireless-link datagram
-     * endpoint ([WLM_ABSTRACT]).
-     *
-     * This path is fire-and-forget: the endpoint does not answer, so a
-     * successful write is the only signal available here. Callers that need
-     * proof must use [readRegion] or [WlmProbe] instead of treating this
-     * return value as a result.
-     *
-     * The socket is opened once and reused for the whole burst, so a 128-frame
-     * 4G burst costs one connect instead of 128. If it cannot be opened, every
-     * frame has failed and the method returns false immediately — callers
-     * should pre-check with [is4gDonglePresent] for a clearer message.
-     *
-     * Attempts every frame regardless of per-frame write failures, but only
-     * returns true if every single write succeeded.
-     */
-    fun sendFramesWlm(
-        frames: List<ByteArray>,
-        interFrameDelayMs: Long = 10,
-        rounds: Int = 1,
-        onProgress: (Float) -> Unit = {}
-    ): Boolean {
-        if (frames.isEmpty() || rounds < 1) return false
-
-        var socket: LocalSocket? = null
-        var allSuccess = true
-        val total = frames.size * rounds
-        var sent = 0
-
-        try {
-            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
-            socket.connect(LocalSocketAddress(WLM_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
-            val out = socket.getOutputStream()
-
-            for (round in 0 until rounds) {
-                for (frame in frames) {
-                    try {
-                        out.apply { write(frame); flush() }
-                    } catch (_: IOException) {
-                        allSuccess = false
-                    }
-                    sent++
-                    onProgress(sent.toFloat() / total)
-                    if (interFrameDelayMs > 0) Thread.sleep(interFrameDelayMs)
-                }
-            }
-        } catch (_: IOException) {
-            // Socket could not be opened (no 4G dongle) — every frame failed.
-            onProgress(1f)
-            return false
-        } finally {
-            try { socket?.close() } catch (_: IOException) {}
-        }
-        return allSuccess
-    }
-
     private fun byteAt(frame: ByteArray, i: Int): Int =
         if (i < frame.size) frame[i].toInt() and 0xFF else 0
-
-    private fun readBytes(input: java.io.InputStream, count: Int): ByteArray? {
-        val out = ByteArray(count)
-        var read = 0
-        while (read < count) {
-            val n = try { input.read(out, read, count - read) } catch (_: IOException) { return null }
-            if (n <= 0) return if (read > 0) out.copyOf(read) else null
-            read += n
-        }
-        return out
-    }
 
     /** Reused ACK read buffer — one read per fast-path frame, no per-frame stream. */
     private val ackBuffer = ByteArray(2048)
@@ -909,8 +854,7 @@ class DumlTransport {
         const val PORT_ALT_2 = 8902
         const val PORT_ALT_3 = 8903
         const val PORT_ALT_4 = 8904
-        // 4G frames go via Unix domain socket, not TCP
-        /** Wireless-link datagram endpoint used by the region switch and 4G bursts. */
+        /** The 4G module's wireless-link datagram endpoint (presence check only). */
         private const val WLM_ABSTRACT = "/duss/mb/0x205"
 
         /** TCP connect timeout for all socket opens to the DUML proxy. */

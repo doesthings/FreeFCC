@@ -1,6 +1,6 @@
 {
   "name": "CE region restore",
-  "description": "Restores the radio's region descriptor to Europe (DE) using the same short sequence as the FCC switch. The descriptor is what the aircraft actually reads, so this is a real region restore rather than a reset hint.",
+  "description": "Writes the CE (DE) country code for both bands. FreeFCC cannot clear the SDR force-FCC register (no documented off value), so if DJI Fly still shows FCC afterwards, restart the aircraft and the controller.",
   "sender": 130,
   "sender_desc": "MOBILE_APP, index 4",
   "cmd_type": 32,
@@ -10,10 +10,40 @@
   "inter_round_delay_ms": 200,
   "read_window_ms": 80,
   "frames": [
-    { "s": 16, "i": 88,  "d": 18,  "p": "030100",             "note": "AUTOTEST: enter service mode (dst=SVO)" },
-    { "s": 0,  "i": 0,   "d": 31,  "p": "000001",             "note": "GENERAL: activate change (dst=WM330_OR_WM220)" },
-    { "s": 7,  "i": 48,  "d": 9,   "p": "44450000444500000100", "note": "WIFI: set region descriptor DE for both bands, 5G on" },
-    { "s": 7,  "i": 48,  "d": 9,   "p": "44450000444500000100", "note": "WIFI: same write repeated for delivery reliability" },
-    { "s": 16, "i": 88,  "d": 18,  "p": "030100",             "note": "AUTOTEST: leave service mode (dst=SVO)" }
+    {
+      "s": 16,
+      "i": 88,
+      "d": 18,
+      "p": "030100",
+      "note": "AUTOTEST: enter service mode (dst=SVO)"
+    },
+    {
+      "s": 0,
+      "i": 0,
+      "d": 31,
+      "p": "000001",
+      "note": "GENERAL: activate change (dst=WM330_OR_WM220)"
+    },
+    {
+      "s": 7,
+      "i": 48,
+      "d": 9,
+      "p": "44450000444500000100",
+      "note": "WIFI: set region descriptor DE for both bands, 5G on"
+    },
+    {
+      "s": 7,
+      "i": 48,
+      "d": 9,
+      "p": "44450000444500000100",
+      "note": "WIFI: same write repeated for delivery reliability"
+    },
+    {
+      "s": 16,
+      "i": 88,
+      "d": 18,
+      "p": "030100",
+      "note": "AUTOTEST: leave service mode (dst=SVO)"
+    }
   ]
 }
