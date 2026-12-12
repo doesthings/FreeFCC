@@ -8,7 +8,7 @@
 [![GitHub release](https://img.shields.io/github/v/release/doesthings/FreeFCC?style=flat-square)](https://github.com/doesthings/FreeFCC/releases)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20project-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/freefcc)
 
-A free and open-source Android app that switches the radio region on DJI smart controllers with a screen, sends 4G activation and deactivation frames, controls aircraft LEDs, and queries device info. No server. No license. No tracking. Just raw DUML commands from JSON profile files.
+A free and open-source Android app that switches the radio region on DJI smart controllers with a screen, controls aircraft LEDs, shows the 4G link state, and queries device info. No server. No license. No tracking. Just raw DUML commands from JSON profile files.
 
 </div>
 
@@ -30,12 +30,12 @@ A free and open-source Android app that switches the radio region on DJI smart c
 
 | Feature | Description |
 |---------|-------------|
-| **FCC Unlock** | Writes the region descriptor and reads it back — reports "verified" only when the readback matches; otherwise reports "sent" and (by default) falls back to the full frame set |
-| **4G Activation / Deactivation** | Sends 4G activation or deactivation frames (aircraft serial read at runtime) and reads the radio's link mode back when available |
+| **FCC Unlock** | Sends the FCC frame set over the controller's DUML proxy, then reads the region back. Shows "verified" when the radio confirms FCC |
+| **4G Link Status** | Reads whether the 4G (Cellular Dongle 2) link is active. Turn 4G on in DJI Fly; FreeFCC no longer sends its own 4G frames (see the v1.6.1 notes) |
 | **LED Control** | Turn aircraft arm LEDs on or off (requires DJI Fly running with aircraft connected) |
 | **Device Info + FCC Diagnostic** | Queries the controller for hardware and firmware version; the Info tab also has a diagnostic that produces a copyable per-frame report for bug reports |
 | **Auto-FCC** | Toggle to automatically connect and apply FCC every time the app opens |
-| **Keepalive** | Re-applies the short region switch every 2 seconds while enabled, so DJI Fly reconnecting does not reset the region to CE |
+| **Keepalive** | Checks the region every 5 seconds and re-applies FCC if DJI Fly or a reconnect resets it to CE. Sends no RC or flight-controller commands |
 | **Auto-Updater** | Checks GitHub for new releases and lets you download/install from the app |
 | **Offline** | Everything runs locally. No internet, no server, no tracking (except update check) |
 | **Open Profiles** | Command frames are plain JSON files you can inspect and edit |
@@ -56,7 +56,7 @@ FreeFCC runs on Android 7.1 (API 25) and newer.
 
 On controllers that already have a working package installer, you can install the APK directly. On an RC 2 without one, sideload the helper apps from the SD card as described in [Install Guide](#install-guide) — you need both the APK and (where required) the helpers.
 
-> **Firmware warning:** On aircraft firmware **01.00.0900** (Mini 5 Pro, Avata 360) and **01.00.1000** (Mavic 4 Pro), the FCC region switch may not take effect even though the frames are sent. FreeFCC now reads the region back after writing and tells you whether the switch **verified** or was only **sent**. If it does not verify on those firmwares, use the **FCC Diagnostic** on the Info tab — it produces a copyable report you can paste into a bug report. LED and 4G are unaffected on those firmwares.
+> **Firmware warning:** Users report that on aircraft firmware **01.00.0900** (Mini 5 Pro, Avata 360) and **01.00.1000** (Mavic 4 Pro) the FCC switch may not take effect even though every frame is sent and acknowledged. That is a change on the aircraft side, not something an app update alone can undo. If FCC does not show up in DJI Fly's transmission graph on those firmwares, run **Info → FCC Diagnostic** and paste the report into an issue.
 
 
 ## Compatibility
@@ -93,7 +93,7 @@ FCC / LED / 4G below is as reported by users on the listed combinations with a s
 | DJI Inspire 3 | Yes | Not tested | Yes — Cellular Dongle 2 | FCC reported working |
 | DJI Matrice 4T | Yes | Not tested | Yes — Cellular Dongle 2 (per DJI's listed compatibility) | Reported working |
 
-4G requires a DJI Cellular Dongle 2 physically connected to the aircraft. The Mini 4 Pro works with the Cellular Dongle 2 plus its mounting kit — earlier versions of this page wrongly claimed the Mini series has no cellular module. The app checks that the dongle endpoint is connectable before sending any 4G frames, and reads the radio's link mode back afterwards when the controller exposes it. The model-code list in the app is advisory only and does not block 4G when a dongle is detected.
+The 4G column is DJI's own Cellular Dongle 2 support. 4G is turned on in DJI Fly; FreeFCC only reports whether the link is up.
 
 Tested on DJI RC 2 firmware v10.00.0700 and DJI RC Pro 2. Older firmware versions should also work, and future versions will likely continue to work unless DJI patches the DUML param write path.
 
@@ -154,15 +154,15 @@ Swipe from the right edge to open ATV Launcher. Open the Files app, find your fo
 
 1. Power on the drone and link it to the controller
 2. Open FreeFCC and tap **Connect**
-3. Tap **Enable FCC Mode**. The app writes the short region switch, reads the region back, and only then says it **verified**. If the readback does not confirm the switch, it reports **sent** and (by default) automatically falls back to the full frame set, then reads back again.
-4. For 4G: tap **Send 4G Activation Frames** (the drone needs to be connected so the app can read its serial number). The app sends 128 frames with the activation flag set, then reads the radio's link mode back when available and tells you what it reported. To turn 4G off, tap **Stop 4G** — the same frames are sent with the activation flag cleared. If the link mode cannot be read, check the DJI Fly app or the Cellular Dongle itself.
-5. To stop: tap **Stop FCC Mode** to restore CE
+3. Tap **Enable FCC Mode**. The app sends the FCC frame set and reads the region back. Turn on **Keepalive** if DJI Fly resets the region when it reconnects.
+4. For 4G: turn it on in DJI Fly. **Check 4G link** in FreeFCC shows whether the radio reports the 4G (HYBRID) link.
+5. To stop: tap **Stop FCC Mode** to write the CE region. If DJI Fly still shows FCC afterwards, restart the aircraft and the controller.
 6. For LED: tap **LED ON** or **LED OFF** (requires DJI Fly running with aircraft connected)
 7. The **Info** tab lets you query the controller's hardware and firmware version and run the **FCC Diagnostic**, which produces a copyable per-frame report (ACK / rejected / no reply, with result codes) for bug reports
 
 ## How Do I Know If It Worked?
 
-First, check FreeFCC itself: it only claims **verified** when the region readback matches what you asked for. **Sent** means the frames went out but the radio could not confirm the new region — on aircraft firmware 01.00.0900 (Mini 5 Pro, Avata 360) and 01.00.1000 (Mavic 4 Pro) the switch may not take effect at all; run the Info-tab diagnostic and attach its report to a bug report.
+FreeFCC shows **verified** when the radio reports the FCC region back. Many controllers never answer that query; then FreeFCC shows **FCC frames sent** (every frame was written to the controller), and the DJI Fly graph below is the real check. If the graph does not change, see the firmware warning above and run the Info-tab diagnostic.
 
 You can also confirm visually in the DJI Fly app. Open the Transmission tab and look at the horizontal bar around -90 dBm:
 
@@ -204,44 +204,33 @@ Every contribution helps cover server costs and keeps development going. Thank y
 
 ## How It Works
 
-The app reaches the radio over two local paths: the controller's wireless-link datagram endpoint, and the DUML TCP proxy at `127.0.0.1:40009`. Which path a controller uses depends on the hardware — RC Pro (`rm510`) and RC Plus (`rm700`) go through the DUML proxy, the others try the wireless-link endpoint first — and the app falls back to the other path if the first one cannot be reached. DUML is DJI's internal command protocol, publicly documented in the [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) project.
+The app talks to the radio through the controller's DUML TCP proxy at `127.0.0.1:40009` (some controllers use 40007 or 8901–8904; the app scans for the right port). DUML is DJI's internal command protocol, publicly documented in the [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) project.
 
 Each command is a small binary packet with a magic byte (`0x55`), a header with sender and receiver info, a payload, and two CRC checksums. The app builds these packets from JSON profile files and sends them over the local link.
 
 ### Region switch and verification
 
-The short switch is a 5-frame set that writes only the radio's region descriptor (including its band-selection fields) — it does not touch flight-controller parameters. After writing, the app reads the region back from the radio:
+`fcc.json` is sent in two rounds. It is the frame set that v1.5.0–v1.5.5 shipped and users confirmed on real RC 2 hardware, minus three frames that never touched the radio region:
 
-- **Verified** — the readback matches the requested region. Only then does the app say the switch is active.
-- **Sent** — the frames were written (and, on the DUML-proxy path, acknowledged), but no matching readback could be obtained. The app reports "sent", never "active".
-- **Mismatch** — the readback still shows the other region.
-- **Failed** — no frame could be written at all; check the drone link.
-If the short switch does not verify and the full-frame-set fallback is left enabled (the default), the app then sends the full 21-frame set — service mode, region, channel groups and power limits, commit, exit service mode — and reads the region back again. CE restore uses the short 5-frame CE set only, with no full-frame-set fallback.
+- two `06:72` frames, the RC's stick-value-lock command. The old keepalive sent them every 2 seconds, which is what froze the zoom/right wheel on some controllers;
+- one flight-controller `max_height` write.
 
-The keepalive service re-applies the short switch every 2 seconds while it is running. That is the small region switch only, not the full frame set.
+The frames that carry the FCC switch are the both-band country-code write (`07:30`, `AU`) and the SDR force-FCC register write (`09:27`, `0xffff0048 = 2`). They are unchanged.
 
-### 4G Profile
+After writing, the app reads the region back (`07:19`). The DUML proxy interleaves telemetry with replies, so the app scans everything it receives for the frame that really answers the query (CRC, sequence, routing and command all have to match):
 
-128 frames are generated at runtime (one round, 10 ms between frames), each carrying the aircraft's serial number in its payload and an activation flag byte (`01` = activate, `00` = deactivate). The serial is read from the controller at runtime by listening for telemetry on the DUML socket; it is cached in SharedPreferences across sessions, and a manually entered serial takes priority.
+- **Verified**: the radio reports the FCC region.
+- **Sent**: every frame was written, but the radio did not answer the query (common). This is the normal success result.
+- **Mismatch**: the radio still reports a CE region. Re-apply, and use the keepalive.
+- **Failed**: the controller could not be reached at all.
 
-**4G requires the dongle.** Only aircraft with a DJI Cellular Dongle 2 attached can use it: Mavic 4 Pro (`wa341`), Matrice 300/350 series (`wa233`/`wa234`), and Inspire 3 (`wm630`) among others, and the Mini 4 Pro (`wa140`) with its Cellular Dongle 2 mounting kit. Earlier versions of this page wrongly said the Mini series has no cellular module. The model's code list in the app is advisory only — the authoritative gate is whether the dongle endpoint is connectable, and the app proceeds whenever a dongle is detected.
+The keepalive checks the region every 5 seconds. While it reads FCC it does nothing. When it reads CE, it re-sends the two radio frames above (`fcc_keepalive.json`). When the radio never answers, it re-sends them every 10 seconds. It sends no RC or flight-controller commands.
 
-**How the 4G frames are sent:**
+CE restore (`ce_restore.json`) writes the `DE` country code for both bands. The force-FCC register has no documented "off" value, so FreeFCC does not guess one; if DJI Fly still shows FCC after a restore, restart the aircraft and the controller.
 
-Unlike the region switch, which can go over the wireless-link endpoint or the DUML proxy, 4G frames are sent via a Unix domain socket at `/duss/mb/0x205` (abstract namespace). This is a separate DJI internal command bus that talks directly to the cellular/4G module. The app writes the frame bytes over that socket and confirms only that the writes succeeded — the 4G module does not acknowledge on this socket. Before sending, the app checks that the socket is connectable; if it is not, it tells you to attach the Cellular Dongle 2 rather than failing 128 times. Before and after sending, it also reads the radio's link mode back when the controller exposes it and reports what the radio says (HYBRID = 4G link active, SDR = no 4G link); if no link mode can be read, it says so instead of guessing.
+### 4G
 
-The frame format is:
-- `sender = 2` (CAMERA)
-- `cmd_type = 0` (Request, NO_ACK_NEEDED, no encryption)
-- `cmd_set = 81` (0x51, 4G command set)
-- `cmd_id = 0..127` (sequential, one per frame)
-- `dst = 238` (0xEE, OFDM_GROUND index 7)
-- `payload = 00 00 <activation flag> + ASCII(aircraft_serial)` — 3-byte prefix; the third byte is the activation flag (`01` on, `00` off)
-
-The aircraft serial is probed by listening on TCP port 40009 for telemetry data. The serial format is typically `1581XXXXXXXXXXX` (16-20 uppercase alphanumeric characters — the factory serial printed on the airframe). If the full serial is not found within the listen window, the app falls back to the shorter model code pattern `W[AM]xxx` (e.g. `WA341`, `WM630`). The serial is cached in SharedPreferences across sessions so the user does not have to re-probe every launch.
-
-4G activation and deactivation both require a DJI Cellular Dongle 2 to be physically connected to the aircraft. Without the dongle, the Unix socket `/duss/mb/0x205` will not exist and the frames will fail to send. FreeFCC detects this with a fast pre-check before sending any frames.
-
+Earlier versions had a "4G activation" button that wrote the same payload to all 128 command IDs of the wireless-link command set (`51:00`–`51:7F`). Those IDs include link-mode switching, routing and test commands. It was never confirmed to activate 4G on any hardware, and there is a report of unexpected aircraft behaviour right after using it. v1.6.1 removes it. FreeFCC now only *reads* the link mode (SDR / transitioning / HYBRID); turn 4G on in DJI Fly.
 
 ### Profile Format
 
@@ -272,21 +261,21 @@ FreeFCC's `DumlBuilder` implements the documented CRC-8 (polynomial 0x8C reflect
 ```
 app/src/main/
   assets/profiles/
-    fcc.json          5 frames, short FCC region switch
-    fcc_deep.json     21 frames, full FCC frame set (fallback)
+    fcc.json           18 frames x 2 rounds, FCC switch
+    fcc_keepalive.json  2 radio-only frames, re-sent by the keepalive when needed
     ce_restore.json    5 frames, CE region restore
-    4g.json           128 frames generated at runtime, 4G activation/deactivation
     device_info.json   1 frame, version inquiry
     led_on.json        1 frame, LED on (port 40007)
     led_off.json       1 frame, LED off (port 40007)
   java/com/freefcc/app/
-    DumlTransport.kt   Frame builder (CRC-8/16) + TCP / wireless-link socket I/O
+    DumlTransport.kt   Frame builder (CRC-8/16) + DUML proxy TCP I/O and reply matching
     Profiles.kt        JSON profile loader
     RegionApplier.kt   Region switch + readback orchestration
     ApplyPolicy.kt     Decides verified / sent / mismatch / failed
     WlmProbe.kt        Reads the radio link mode (SDR / TRANSITIONAL / HYBRID)
     DiagnosticReport.kt Copyable per-frame FCC diagnostic report
-    FccKeepaliveService.kt 2-second keepalive loop
+    KeepalivePolicy.kt Read-first keepalive decision (pure, unit-tested)
+    FccKeepaliveService.kt Foreground keepalive service
     FccViewModel.kt    State management + business logic
     MainActivity.kt    Compose UI with animations
   res/

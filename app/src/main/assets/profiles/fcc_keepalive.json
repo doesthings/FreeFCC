@@ -1,0 +1,28 @@
+{
+  "name": "FCC hold",
+  "description": "Radio-only frames the keepalive re-sends when the radio does not report the FCC region: the both-band AU country code and the SDR force-FCC register. No RC stick-lock frames and no flight-controller writes, so it is safe to send during flight.",
+  "sender": 130,
+  "sender_desc": "MOBILE_APP, index 4",
+  "cmd_type": 32,
+  "cmd_type_desc": "Request, ACK_BEFORE_EXEC, no encryption",
+  "rounds": 1,
+  "inter_frame_delay_ms": 30,
+  "inter_round_delay_ms": 0,
+  "read_window_ms": 50,
+  "frames": [
+    {
+      "s": 7,
+      "i": 48,
+      "d": 9,
+      "p": "41550000415500000100",
+      "note": "WIFI set country code AU for both bands"
+    },
+    {
+      "s": 9,
+      "i": 39,
+      "d": 9,
+      "p": "00024800ffff0200000000",
+      "note": "SDR write 0xffff0048 = 2 (force FCC)"
+    }
+  ]
+}

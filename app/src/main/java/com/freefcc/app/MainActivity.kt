@@ -222,22 +222,20 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                 state.isFccEnabled -> {
                     when (state.fccOutcome) {
                         "verified" -> BodyText(
-                            ("FCC region verified on the aircraft" +
-                                if (state.regionReadback.isNotEmpty()) " (region ${state.regionReadback})" else "") +
-                                if (state.appliedVia.isNotEmpty()) " — via ${state.appliedVia}" else "",
+                            "FCC mode active — the radio reports region ${state.regionReadback}.",
                             Green
                         )
-                        "sent" -> BodyText(
-                            "FCC frames sent, not confirmed on the aircraft. " +
-                                "Run the FCC diagnostic on the Info tab to see what the drone replied.",
+                        "mismatch" -> BodyText(
+                            "FCC frames were sent, but the radio still reports region ${state.regionReadback}. " +
+                                "Tap Re-Apply FCC, and keep the keepalive on. If it stays in CE, your aircraft " +
+                                "firmware may block the switch — run the FCC diagnostic on the Info tab.",
                             Amber
                         )
-                        "mismatch" -> BodyText(
-                            "The aircraft still reports region ${state.regionReadback}. " +
-                                "See the activity log for details.",
-                            Red
+                        else -> BodyText(
+                            "FCC frames sent. To confirm, open the transmission graph in DJI Fly: in FCC mode the " +
+                                "signal line reaches past the 1 km mark. Make sure the drone was on and linked.",
+                            Green
                         )
-                        else -> BodyText("FCC frames sent.", Green)
                     }
                     if (state.fccDetail.isNotEmpty()) {
                         Spacer(Modifier.height(6.dp))
@@ -290,10 +288,6 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                 Spacer(Modifier.height(16.dp))
                 SerialRow(state.aircraftSerial, enabled = !state.isHardwareBusy) { viewModel.probeSerial() }
             }
-            if (state.isConnected) {
-                Spacer(Modifier.height(16.dp))
-                DeepFallbackRow(state, viewModel)
-            }
         }
 
         Spacer(Modifier.height(16.dp))
@@ -316,7 +310,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                         )
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            "4G Mode",
+                            "4G Link",
                             color = TextWhite,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
@@ -326,7 +320,9 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                     Spacer(Modifier.height(12.dp))
                     BodyText(
                         if (state.fourGMessage.isNotEmpty()) state.fourGMessage
-                        else "Sends the 4G activation frames, then asks the radio for its link mode. Needs the aircraft serial above and a Cellular Dongle 2 attached to the aircraft.",
+                        else "Shows whether the 4G (Cellular Dongle 2) link is active. Turn 4G on in DJI Fly. " +
+                            "FreeFCC no longer sends its own 4G frames: they were never confirmed to work and " +
+                            "could reach unrelated link commands on the aircraft.",
                         TextGray
                     )
                     if (state.fourGLinkMode.isNotEmpty()) {
@@ -373,28 +369,17 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                     ) { viewModel.probeSerial() }
                     if (serialField.isNotBlank() && serialField != state.manualSerial) {
                         Spacer(Modifier.height(8.dp))
-                        GlowButton("Use this serial for 4G", Cyan, filled = false, enabled = !state.isHardwareBusy) {
+                        GlowButton("Save this serial", Cyan, filled = false, enabled = !state.isHardwareBusy) {
                             viewModel.setManualSerial(serialField)
                         }
                     }
 
                     Spacer(Modifier.height(20.dp))
 
-                    if (state.is4gBusy) {
-                        ProgressDisplay(state.busyProgress, "Sending 4G frames...")
-                    } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            GlowButton("Send 4G Activation Frames", Amber, enabled = !state.isHardwareBusy) {
-                                viewModel.send4gActivationFrames()
-                            }
-                            GlowButton("Stop 4G", Amber, filled = false, enabled = !state.isHardwareBusy) {
-                                viewModel.stop4gActivationFrames()
-                            }
-                        }
-                    }
+                    GlowButton(
+                        if (state.is4gBusy) "Checking 4G link…" else "Check 4G link",
+                        Amber, filled = false, enabled = !state.isHardwareBusy && !state.is4gBusy
+                    ) { viewModel.check4gLink() }
                 }
                 Spacer(Modifier.height(16.dp))
             }
@@ -1031,7 +1016,7 @@ private fun SupportPage() {
             Text("About", color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(12.dp))
             BodyText(
-                "FreeFCC sends DUML commands to your DJI controller to unlock FCC mode and enable 4G. " +
+                "FreeFCC sends DUML commands to your DJI controller to switch the radio to FCC mode. " +
                 "It works fully offline with no server or license. " +
                 "The protocol is publicly documented in the dji-firmware-tools project.",
                 TextGray
@@ -1174,7 +1159,7 @@ private fun KeepaliveRow(state: AppState, viewModel: FccViewModel) {
             Text("Keepalive", color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(2.dp))
             Text(
-                if (state.isKeepaliveRunning) "Re-applying the region switch every 2s"
+                if (state.isKeepaliveRunning) "Checking the region every 5 s, re-applying if it drops to CE"
                 else "Re-apply while DJI Fly runs, in case it resets the region",
                 color = if (state.isKeepaliveRunning) Green else TextGray,
                 fontSize = 11.sp,
@@ -1197,51 +1182,21 @@ private fun KeepaliveRow(state: AppState, viewModel: FccViewModel) {
     }
 }
 
-/** Whether an unconfirmed switch escalates to the full frame set. */
-@Composable
-private fun DeepFallbackRow(state: AppState, viewModel: FccViewModel) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text("Full frame set fallback", color = TextWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(2.dp))
-            Text(
-                "If the short region switch cannot be confirmed, send the full legacy frame set too.",
-                color = TextGray,
-                fontSize = 11.sp,
-                lineHeight = 15.sp
-            )
-        }
-        Spacer(Modifier.width(12.dp))
-        Switch(
-            checked = state.deepFallback,
-            onCheckedChange = { enabled -> viewModel.setDeepFallback(enabled) },
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Cyan,
-                checkedTrackColor = Cyan.copy(0.3f),
-                uncheckedThumbColor = TextGray,
-                uncheckedTrackColor = BgLight
-            )
-        )
-    }
-}
-
 /** Subtitle for the mode badge: only a read-back-verified switch claims more. */
 private fun modeSubtitle(state: AppState): String = when (state.fccOutcome) {
     "verified" -> "Verified on the aircraft" +
         if (state.regionReadback.isNotEmpty()) " — region ${state.regionReadback}" else ""
-    "sent" -> "Frames sent — not confirmed on the aircraft"
+    "sent" -> if (state.isFccEnabled) "FCC frames sent to the aircraft" else "CE frames sent to the aircraft"
     "mismatch" -> "Region still reads ${state.regionReadback.ifEmpty { "unchanged" }}"
     "failed" -> "Last switch failed"
-    else -> if (state.isFccEnabled) "Frames sent — not verified on aircraft" else "Default region"
+    else -> if (state.isFccEnabled) "FCC frames sent to the aircraft" else "Default region"
 }
 
 private fun modeColor(state: AppState): Color = when (state.fccOutcome) {
     "verified" -> Green.copy(0.7f)
-    "sent" -> Amber
-    "mismatch", "failed" -> Red
+    "sent" -> if (state.isFccEnabled) Green.copy(0.7f) else TextGray
+    "mismatch" -> Amber
+    "failed" -> Red
     else -> if (state.isFccEnabled) Green.copy(0.7f) else TextGray
 }
 

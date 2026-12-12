@@ -159,22 +159,6 @@ class ApplyPolicyTest {
         assertFalse(ApplyPolicy.isEurope(" au "))
     }
 
-    // ---- regionPathFor ----------------------------------------------------
-
-    @Test
-    fun regionPathFor_tcpControllers_isTcp() {
-        for (device in listOf("rm510", "RM510", "Rm510", "rm700", "RM700", "Rm700")) {
-            assertEquals("$device should use TCP", RegionApplier.Path.TCP, ApplyPolicy.regionPathFor(device))
-        }
-    }
-
-    @Test
-    fun regionPathFor_otherDevices_isWlm() {
-        for (device in listOf("rc331", "rc520", "rm330", "", "RC331", "unknown-device")) {
-            assertEquals("'$device' should use WLM", RegionApplier.Path.WLM, ApplyPolicy.regionPathFor(device))
-        }
-    }
-
     // ---- describeLinkMode -------------------------------------------------
 
     @Test

@@ -152,57 +152,92 @@ class RegionParseTest {
     private val auPayload = "41550000415500000100"
     private val dePayload = "44450000444500000100"
 
+    /** The v1.5.x 21-frame FCC sequence, which users confirmed on real RC 2 hardware. */
+    private val v155FccFrames = listOf(
+        Triple(16, 88, 18) to "030100",
+        Triple(6, 114, 6) to "00000000000100",
+        Triple(3, 249, 3) to "8A237103F401",
+        Triple(0, 0, 31) to "000001",
+        Triple(0, 50, 111) to "3131000000",
+        Triple(3, 175, 3) to "032400000000000000",
+        Triple(7, 48, 9) to auPayload,
+        Triple(7, 48, 9) to auPayload,
+        Triple(9, 39, 9) to "00024800FFFF0200000000",
+        Triple(9, 39, 9) to "00026300FFFF0300000000",
+        Triple(7, 24, 7) to "FF415500",
+        Triple(7, 25, 9) to "C0",
+        Triple(3, 249, 146) to "D04AEFFB01",
+        Triple(3, 249, 146) to "D04AEFFB00",
+        Triple(0, 229, 111) to "323201",
+        Triple(3, 249, 3) to "236B820101",
+        Triple(3, 249, 3) to "8773E68A01",
+        Triple(6, 140, 9) to "000300",
+        Triple(6, 140, 9) to "000100",
+        Triple(6, 114, 6) to "000000000001FF",
+        Triple(16, 88, 18) to "030100"
+    )
+
+    private fun frames(json: String): List<Pair<Triple<Int, Int, Int>, String>> =
+        frameHeaders(json).zip(payloads(json))
+
+    private val stickLock = Triple(6, 114, 6)
+    private val maxHeightWrite = Triple(3, 249, 3) to "8A237103F401"
+
     @Test
-    fun fccProfile_hasFiveDocumentedFrames() {
+    fun fccProfile_isV155SequenceWithoutStickLockOrMaxHeight() {
         val json = profileText("fcc.json")
         assertEquals(130, intField(json, "sender"))
         assertEquals(32, intField(json, "cmd_type"))
         assertEquals(2, intField(json, "rounds"))
-        assertEquals(5, frameHeaders(json).size)
-        assertEquals(
-            listOf("030100", "000001", auPayload, auPayload, "030100"),
-            payloads(json)
-        )
+        assertEquals(30, intField(json, "inter_frame_delay_ms"))
+        assertEquals(100, intField(json, "inter_round_delay_ms"))
+        assertEquals(50, intField(json, "read_window_ms"))
+
+        val expected = v155FccFrames.filter { it.first != stickLock && it != maxHeightWrite }
+        assertEquals(18, expected.size)
+        assertEquals(expected, frames(json))
     }
 
     @Test
-    fun ceRestoreProfile_matchesFccExceptDePayload() {
-        val fcc = profileText("fcc.json")
-        val ce = profileText("ce_restore.json")
+    fun fccProfile_keepsBothRadioRegionMechanisms() {
+        val f = frames(profileText("fcc.json"))
+        assertTrue("AU country-code write missing", Triple(7, 48, 9) to auPayload in f)
+        assertTrue("force-FCC SDR write missing", Triple(9, 39, 9) to "00024800FFFF0200000000" in f)
+    }
 
-        assertEquals(130, intField(ce, "sender"))
-        assertEquals(32, intField(ce, "cmd_type"))
-        assertEquals(2, intField(ce, "rounds"))
-        assertEquals(5, frameHeaders(ce).size)
-        assertEquals(
-            listOf("030100", "000001", dePayload, dePayload, "030100"),
-            payloads(ce)
-        )
-
-        // Identical except the region-descriptor payload.
-        assertEquals(intField(fcc, "sender"), intField(ce, "sender"))
-        assertEquals(intField(fcc, "cmd_type"), intField(ce, "cmd_type"))
-        assertEquals(intField(fcc, "rounds"), intField(ce, "rounds"))
-        assertEquals(frameHeaders(fcc), frameHeaders(ce))
-
-        val fccPayloads = payloads(fcc)
-        val cePayloads = payloads(ce)
-        assertEquals(fccPayloads.size, cePayloads.size)
-        for (i in fccPayloads.indices) {
-            if (i == 2 || i == 3) {
-                assertEquals(auPayload, fccPayloads[i])
-                assertEquals(dePayload, cePayloads[i])
-            } else {
-                assertEquals("frame $i payload must be identical", fccPayloads[i], cePayloads[i])
-            }
+    @Test
+    fun noProfile_sendsTheRcStickLockCommand() {
+        for (name in listOf("fcc.json", "fcc_keepalive.json", "ce_restore.json")) {
+            assertTrue(
+                "$name must not send 06:72 (RC stick-value lock)",
+                frameHeaders(profileText(name)).none { it.first == 6 && it.second == 114 }
+            )
         }
     }
 
     @Test
-    fun fccDeepProfile_has21Frames() {
-        val json = profileText("fcc_deep.json")
-        assertEquals(21, frameHeaders(json).size)
-        assertEquals(21, payloads(json).size)
-        assertTrue(payloads(json).all { it.isNotEmpty() })
+    fun keepaliveProfile_isRadioOnly() {
+        val json = profileText("fcc_keepalive.json")
+        assertEquals(130, intField(json, "sender"))
+        assertEquals(32, intField(json, "cmd_type"))
+        assertEquals(1, intField(json, "rounds"))
+        assertEquals(
+            listOf(Triple(7, 48, 9) to auPayload, Triple(9, 39, 9) to "00024800FFFF0200000000"),
+            frames(json)
+        )
+        // No flight-controller (cmd set 3) or perception/service-mode (16) writes mid-flight.
+        assertTrue(frameHeaders(json).none { it.first == 3 || it.first == 16 })
+    }
+
+    @Test
+    fun ceRestoreProfile_writesDeForBothBands() {
+        val json = profileText("ce_restore.json")
+        assertEquals(130, intField(json, "sender"))
+        assertEquals(32, intField(json, "cmd_type"))
+        assertEquals(
+            listOf("030100", "000001", dePayload, dePayload, "030100"),
+            payloads(json)
+        )
+        assertTrue("CE restore must never write the AU code", auPayload !in payloads(json))
     }
 }
