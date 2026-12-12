@@ -102,7 +102,9 @@ class AckClassificationTest {
     fun maskSerial_hidesMiddle() {
         assertEquals("1581**********AB", DiagnosticReport.maskSerial("1581123456789XAB"))
         assertEquals("not detected", DiagnosticReport.maskSerial(""))
-        assertEquals("WA341", DiagnosticReport.maskSerial("WA341"))
+        // Short model-code serials are masked too — reports are posted publicly.
+        assertEquals("***41", DiagnosticReport.maskSerial("WA341"))
+        assertEquals("**", DiagnosticReport.maskSerial("AB"))
     }
 
     @Test

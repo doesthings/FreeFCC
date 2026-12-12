@@ -1,6 +1,6 @@
 {
-  "name": "FCC hold",
-  "description": "Radio-only frames the keepalive re-sends when the radio does not report the FCC region: the both-band AU country code and the SDR force-FCC register. No RC stick-lock frames and no flight-controller writes, so it is safe to send during flight.",
+  "name": "FCC Keepalive",
+  "description": "Re-applies FCC radio mode every 2s over TCP 40009 to prevent DJI Fly from resetting to CE. Uses only TCP-confirmed-working frames.",
   "sender": 130,
   "sender_desc": "MOBILE_APP, index 4",
   "cmd_type": 32,
@@ -10,19 +10,9 @@
   "inter_round_delay_ms": 0,
   "read_window_ms": 50,
   "frames": [
-    {
-      "s": 7,
-      "i": 48,
-      "d": 9,
-      "p": "41550000415500000100",
-      "note": "WIFI set country code AU for both bands"
-    },
-    {
-      "s": 9,
-      "i": 39,
-      "d": 9,
-      "p": "00024800ffff0200000000",
-      "note": "SDR write 0xffff0048 = 2 (force FCC)"
-    }
+    { "s": 16, "i": 88,  "d": 18,  "p": "030100",             "note": "AUTOTEST enter service mode" },
+    { "s": 6,  "i": 114, "d": 6,   "p": "00000000000100",     "note": "RADIO set region to FCC (01)" },
+    { "s": 6,  "i": 114, "d": 6,   "p": "000000000001ff",     "note": "RADIO commit region change" },
+    { "s": 16, "i": 88,  "d": 18,  "p": "030100",             "note": "AUTOTEST exit service mode" }
   ]
 }

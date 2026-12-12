@@ -1,5 +1,6 @@
 package com.freefcc.app
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -141,5 +142,14 @@ class UpdateCheckerTest {
     fun isNewerThan_numericNotLexical() {
         assertTrue(info("1.10").isNewerThan("1.9"))
         assertFalse(info("1.9").isNewerThan("1.10"))
+    }
+
+    @Test
+    fun isNewerThan_upperCaseVAndSuffixes() {
+        assertTrue(info("V1.6.2").isNewerThan("1.6.1"))
+        assertFalse(info("V1.6.1").isNewerThan("1.6.1"))
+        // A suffix must not drop the segment: 1.7.0-rc1 is 1.7.0, not 1.7.
+        assertEquals(listOf(1, 7, 0), UpdateInfo.parseVersion("1.7.0-rc1"))
+        assertTrue(info("1.6.10").isNewerThan("1.6.9"))
     }
 }
