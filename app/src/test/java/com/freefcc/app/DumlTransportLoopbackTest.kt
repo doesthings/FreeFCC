@@ -42,13 +42,27 @@ class DumlTransportLoopbackTest {
 
     @Test
     fun sendFrames_deliversEveryFrameOfEveryRound() {
-        // A representative slice of the FCC profile: service mode, both RADIO
-        // 06:72 region frames, and the AU + force-FCC writes.
+        // The exact 21-frame v1.5.5 FCC sequence, in profile order.
         val frames = listOf(
             frame(16, 88, 18, "030100"),
             frame(6, 114, 6, "00000000000100"),
+            frame(3, 249, 3, "8a237103f401"),
+            frame(0, 0, 31, "000001"),
+            frame(0, 50, 111, "3131000000"),
+            frame(3, 175, 3, "032400000000000000"),
+            frame(7, 48, 9, "41550000415500000100"),
             frame(7, 48, 9, "41550000415500000100"),
             frame(9, 39, 9, "00024800ffff0200000000"),
+            frame(9, 39, 9, "00026300ffff0300000000"),
+            frame(7, 24, 7, "ff415500"),
+            frame(7, 25, 9, "c0"),
+            frame(3, 249, 146, "d04aeffb01"),
+            frame(3, 249, 146, "d04aeffb00"),
+            frame(0, 229, 111, "323201"),
+            frame(3, 249, 3, "236b820101"),
+            frame(3, 249, 3, "8773e68a01"),
+            frame(6, 140, 9, "000300"),
+            frame(6, 140, 9, "000100"),
             frame(6, 114, 6, "000000000001ff"),
             frame(16, 88, 18, "030100")
         )
