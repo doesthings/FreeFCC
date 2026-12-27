@@ -30,6 +30,8 @@ data class AppState(
     val isConnected: Boolean = false,
     val isFccEnabled: Boolean = false,
     val is4gBusy: Boolean = false,
+    val cellularSession: Boolean = false,
+    val wirelessOnly: Boolean = false,
     val fourGMessage: String = "",
     val isBusy: Boolean = false,
     val isHardwareBusy: Boolean = false,
@@ -65,6 +67,7 @@ data class AppState(
     val regionReadback: String = "",
     val appliedVia: String = "",
     val fccPath: FccPath = FccPath.LEGACY,
+    val fccMode: FccMode = FccMode.AUTO,
     // 4G: last link-mode reading from the radio
     val fourGLinkMode: String = "",
     val aircraftFirmware: String = ""
@@ -85,7 +88,7 @@ enum class FccPath { LEGACY, COMPACT, ROUTED }
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val APP_VERSION = "1.7.0"
+        const val APP_VERSION = "1.7.1"
 
         /**
          * How long a user action waits for a background keepalive write to
@@ -158,11 +161,13 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         if (initialized) return
         initialized = true
         val model = try { Build.DEVICE } catch (_: Exception) { "unknown" }
-        val autoEnabled = prefs.getBoolean("auto_fcc", false)
+        val cellular = prefs.contains("cellular_aircraft")
+        val autoEnabled = !cellular && prefs.getBoolean("auto_fcc", false)
         // Sync the keepalive toggle with the persistent flag so the UI is
         // correct after a process restart (e.g. low-memory kill + sticky restart).
         val keepaliveRunning = FccKeepaliveService.isRunningFlagSet(app)
-        update { copy(controllerModel = model, status = "disconnected", autoFcc = autoEnabled, isKeepaliveRunning = keepaliveRunning) }
+        update { copy(controllerModel = model, status = "disconnected", autoFcc = autoEnabled,
+            isKeepaliveRunning = keepaliveRunning, cellularSession = cellular) }
 
         if (autoEnabled) {
             log("Auto-FCC enabled — connecting and applying...")
@@ -180,6 +185,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * The setting is saved to SharedPreferences and persists across restarts.
      */
     fun toggleAutoFcc() {
+        if (_state.value.cellularSession || _state.value.is4gBusy) return
         val newValue = !_state.value.autoFcc
         prefs.edit().putBoolean("auto_fcc", newValue).apply()
         update { copy(autoFcc = newValue) }
@@ -208,12 +214,12 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 // Right after the controller boots, DJI's local services can
                 // take a few seconds to come up; retry instead of giving up on
                 // the first miss (about 20 s in total).
-                var found = transport.connect()
+                var found = transport.connectRadio(_state.value.controllerModel, ::log)
                 var attempt = 1
                 while (!found && attempt < AUTO_CONNECT_ATTEMPTS) {
                     update { copy(message = "Waiting for the controller... ($attempt/$AUTO_CONNECT_ATTEMPTS)") }
                     delay(2000)
-                    found = transport.connect()
+                    found = transport.connectRadio(_state.value.controllerModel, ::log)
                     attempt++
                 }
                 if (!found) {
@@ -224,10 +230,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
                 log("Auto-FCC: controller connected")
                 val detectedPort = transport.getDetectedPort()
-                if (detectedPort > 0) {
-                    log("DUML port detected: $detectedPort")
-                }
-                val serial = transport.probeSerial(1500)
+                log(if (detectedPort > 0) "DUML port detected: $detectedPort" else "Wireless-only connection")
+                val serial = if (detectedPort > 0) transport.probeSerial(1500) else ""
                 if (serial.isNotEmpty()) {
                     prefs.edit().putString("aircraft_serial", serial).apply()
                 }
@@ -236,6 +240,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                         status = "connected",
                         isConnected = true,
                         aircraftSerial = serial,
+                        wirelessOnly = detectedPort < 0,
                         message = "Connected. Auto-applying FCC..."
                     )
                 }
@@ -293,15 +298,13 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         runOnIO {
             try {
-                if (transport.connect()) {
+                if (transport.connectRadio(_state.value.controllerModel, ::log)) {
                     log("Controller connected")
                     val detectedPort = transport.getDetectedPort()
-                    if (detectedPort > 0) {
-                        log("DUML port detected: $detectedPort")
-                    }
+                    log(if (detectedPort > 0) "DUML port detected: $detectedPort" else "Wireless-only connection")
                     // Fast passive probe only at connect; the full probe runs on
                     // demand (Read Serial, Info) so Connect stays quick.
-                    val serial = transport.probeSerial(1500)
+                    val serial = if (detectedPort > 0) transport.probeSerial(1500) else ""
                     if (serial.isNotEmpty()) {
                         prefs.edit().putString("aircraft_serial", serial).apply()
                     }
@@ -322,7 +325,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                                 "Connected. Ready to apply FCC."
                             },
                             isConnected = true,
-                            aircraftSerial = shownSerial
+                            aircraftSerial = shownSerial,
+                            wirelessOnly = detectedPort < 0
                         )
                     }
                     if (serial.isNotEmpty()) log("Aircraft serial: ${DiagnosticReport.maskSerial(serial)}")
@@ -355,8 +359,13 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // --- FCC ---
 
-    /** The compact alternative is opt-in and never overrides a discovered route. */
-    fun enableFcc(compact: Boolean = false) {
+    /** Selection is local to this session. Changing it never sends a command. */
+    fun selectFccMode(mode: FccMode) {
+        update { if (isHardwareBusy || isBusy || isRunningDiagnostic) this else copy(fccMode = mode) }
+    }
+
+    fun enableFcc() {
+        if (_state.value.cellularSession) return
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
@@ -366,7 +375,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         runOnIO {
             try {
-                val result = applyRegion(Region.FCC, compact)
+                val result = applyRegion(Region.FCC, _state.value.fccMode)
                 publishApplyResult(result)
                 if (result.verdict.outcome != ApplyOutcome.FAILED && _state.value.fccPath == FccPath.LEGACY) {
                     startKeepalive()
@@ -384,7 +393,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** Restores the CE (Europe) region descriptor. */
     fun disableFcc() {
-        if (_state.value.fccPath == FccPath.ROUTED) return
+        if (_state.value.fccPath == FccPath.ROUTED || _state.value.cellularSession || _state.value.wirelessOnly) return
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
@@ -410,14 +419,15 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun fccProfile(compact: Boolean = false): Profiles.Profile {
+    private fun fccProfile(mode: FccMode): Profiles.Profile {
         val model = _state.value.controllerModel
         val started = android.os.SystemClock.elapsedRealtime()
         if (_state.value.isBusy) update { copy(message = "Checking firmware routes…") }
-        val discovered = transport.discoverFccRouting(model, ::log)
-        val routing = if (!discovered.routed && compact) {
-            FccRouting.compact(model, transport.isRouterReachable())
-        } else discovered
+        val wirelessOnly = _state.value.wirelessOnly
+        val discovered = transport.discoverFccRouting(model, ::log, wirelessOnly)
+        check(!wirelessOnly || discovered.wirelessOnly) { "Wireless route lost. Check the aircraft link and retry. Nothing sent." }
+        val routing = discovered.forMode(mode, model,
+            wlmAvailable = mode != FccMode.AUTO && (discovered.datagram || transport.isRouterReachable()))
         val path = when {
             routing.routed -> FccPath.ROUTED
             routing.compact -> FccPath.COMPACT
@@ -430,8 +440,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         return Profiles.load(app, if (routing.compact) "fcc_compact.json" else "fcc.json", routing)
     }
 
-    private fun applyRegion(requested: Region, compact: Boolean = false): RegionApplier.Result {
-        val profile = if (requested == Region.CE) Profiles.load(app, "ce_restore.json") else fccProfile(compact)
+    private fun applyRegion(requested: Region, mode: FccMode = FccMode.AUTO): RegionApplier.Result {
+        val profile = if (requested == Region.CE) Profiles.load(app, "ce_restore.json") else fccProfile(mode)
         val started = android.os.SystemClock.elapsedRealtime()
         val sending = "Sending ${profile.frames.size} frames × ${profile.rounds} rounds ($requested)"
         log("$sending · frame ${profile.interFrameDelay} ms · round ${profile.interRoundDelay} ms")
@@ -495,7 +505,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * lifecycle so it keeps working when the user switches to DJI Fly.
      */
     fun startKeepalive() {
-        if (_state.value.fccPath != FccPath.LEGACY) return
+        if (_state.value.fccPath != FccPath.LEGACY || _state.value.cellularSession ||
+            _state.value.is4gBusy || _state.value.wirelessOnly) return
         if (_state.value.isKeepaliveRunning) {
             log("Keepalive already running")
             return
@@ -566,40 +577,73 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // --- 4G ---
 
-    /**
-     * Reads the radio's link mode (SDR / transitioning / HYBRID) without
-     * writing anything to the aircraft.
-     *
-     * Earlier builds had a "4G activation" button that wrote the same payload
-     * to all 128 command IDs of the wireless-link command set (51:00–51:7F).
-     * Those IDs include link-mode switching, routing and test commands, it
-     * was never confirmed to activate 4G on any hardware, and it is not safe
-     * to fire blindly at a powered aircraft, so it was removed. 4G is turned
-     * on from DJI Fly; this only reports the state.
-     */
-    fun check4gLink() {
+    fun check4gLink(monitor: Boolean = false) {
         if (_state.value.is4gBusy) return
-        update { copy(is4gBusy = true, fourGMessage = "") }
+        val token = HardwareLock.tryBeginToken(silent = monitor) ?: return
+        if (!monitor) update { copy(is4gBusy = true) }
         runOnIO {
             try {
-                val router = transport.isRouterReachable()
-                val mode = WlmProbe.read()
-                val text = ApplyPolicy.describeLinkMode(mode)
-                val message = when {
-                    mode == WlmProbe.LinkMode.HYBRID -> "4G link is up — the radio reports HYBRID."
-                    !router && mode == WlmProbe.LinkMode.UNKNOWN ->
-                        "No wireless-link endpoint found on this controller, and the radio did not report a link mode."
-                    mode == WlmProbe.LinkMode.UNKNOWN -> "The radio did not report its link mode."
-                    else -> "$text. Turn on Enhanced Transmission (4G) in DJI Fly."
+                val text = ApplyPolicy.describeLinkMode(WlmProbe.read())
+                val changed = _state.value.fourGLinkMode != text
+                update { copy(fourGLinkMode = text, fourGMessage = if (changed || !monitor) "" else fourGMessage) }
+                if (!monitor || changed) log("4G link: $text")
+            } finally {
+                if (!monitor) update { copy(is4gBusy = false) }
+                HardwareLock.end(token)
+            }
+        }
+    }
+
+    fun change4g(serial: String, enable: Boolean) {
+        val state = _state.value
+        val owner = prefs.getString("cellular_aircraft", null)
+        val error = when {
+            !state.isConnected -> "Connect first."
+            state.autoFcc || FccKeepaliveService.isRunningFlagSet(app) -> "Turn off Auto-FCC and Keepalive first."
+            !CellularSession.validSerial(serial) -> "Enter the full 20-character serial."
+            owner != null && owner != serial -> "Use the aircraft serial that started this session."
+            !enable && owner == null -> "No 4G session to stop."
+            else -> null
+        }
+        if (error != null) {
+            update { copy(fourGMessage = error) }
+            return
+        }
+        if (!beginHardwareOp()) {
+            update { copy(fourGMessage = "Radio busy. Wait a moment and retry.") }
+            return
+        }
+        val action = if (enable) "on" else "off"
+        update { copy(is4gBusy = true, fourGMessage = "Checking 4G prerequisites…", fourGLinkMode = "") }
+        log("4G $action requested")
+        runOnIO {
+            try {
+                if (!transport.isRouterReachable()) {
+                    update { copy(fourGMessage = "Wireless router unavailable. Nothing sent.") }
+                    log("4G $action: router unavailable")
+                    return@runOnIO
                 }
-                update { copy(is4gBusy = false, fourGLinkMode = text, fourGMessage = message) }
-                log("4G link check: $text (router ${if (router) "present" else "not found"})")
+                val session = CellularSession(ControllerCellularLink(transport), holdFcc = { hold ->
+                    if (hold && owner == serial) return@CellularSession
+                    val edit = prefs.edit()
+                    if (hold) edit.putString("cellular_aircraft", serial) else edit.remove("cellular_aircraft")
+                    check(edit.commit()) { "Cannot save 4G session state" }
+                    update { copy(cellularSession = hold, isFccEnabled = false, fccOutcome = "",
+                        fccDetail = "", regionReadback = "", appliedVia = "", lastAckSummary = "",
+                        status = "connected", fourGMessage = "Changing 4G link…") }
+                })
+                val result = session.change(serial, enable)
+                val text = ApplyPolicy.describeLinkMode(result.mode)
+                update { copy(fourGLinkMode = text, fourGMessage = result.message) }
+                log("4G $action: $text · ${result.message}")
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (e: Throwable) {
-                // Throwable, not Exception: a missing socket API on an old
-                // Android build throws an Error that would otherwise crash.
-                update { copy(is4gBusy = false, fourGMessage = "4G check error: ${e.message}") }
+            } catch (e: IllegalStateException) {
+                update { copy(fourGMessage = "Session storage failed. Check the link and region before flight.") }
+                log("4G $action: cannot save session")
+            } finally {
+                update { copy(is4gBusy = false) }
+                endHardwareOp()
             }
         }
     }
@@ -743,7 +787,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * measurement, but never start a background hold from a diagnostic.
      */
     fun runFccDiagnostic() {
-        if (!isControllerReachable()) return
+        if (!isControllerReachable() || _state.value.cellularSession) return
         if (!beginHardwareOp()) {
             log("Hardware busy — stop the keepalive or wait for the current operation, then retry the diagnostic.")
             return
@@ -753,7 +797,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         runOnIO {
             try {
-                val profile = fccProfile()
+                val profile = fccProfile(_state.value.fccMode)
                 val routing = profile.routing
                 val builder = DumlBuilder()
                 // Read-only version inquiries (GENERAL 0x00/0x01).

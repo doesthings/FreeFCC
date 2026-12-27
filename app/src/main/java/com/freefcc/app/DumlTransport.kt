@@ -152,6 +152,19 @@ class DumlBuilder {
             return c and 0xFFFF
         }
 
+        /** Length of one complete DUML v1 frame, or zero for noise, damage or truncation. */
+        internal fun validFrameLength(data: ByteArray, offset: Int): Int {
+            if (data.size - offset < 13 || data[offset].toInt() != 0x55) return 0
+            val header = data[offset + 2].toInt()
+            if (header shr 2 != 1) return 0
+            val len = (data[offset + 1].toInt() and 255) or ((header and 3) shl 8)
+            if (len < 13 || len > data.size - offset) return 0
+            if (crc8(data, offset, 3) != (data[offset + 3].toInt() and 255)) return 0
+            val end = offset + len
+            val expected = (data[end - 2].toInt() and 255) or ((data[end - 1].toInt() and 255) shl 8)
+            return if (crc16(data, offset, len - 2) == expected) len else 0
+        }
+
         /**
          * Validates a raw response frame against the request it should answer.
          *
@@ -169,19 +182,8 @@ class DumlBuilder {
          * @return the response payload on success, or null on any mismatch
          */
         fun validateResponse(request: ByteArray, response: ByteArray): ByteArray? {
-            if (response.size < 13) return null
-            if (response[0] != 0x55.toByte()) return null
-
-            val totalLength = (response[1].toInt() and 0xFF) or ((response[2].toInt() and 0x03) shl 8)
-            if (totalLength < 13 || totalLength > 1023) return null
-            if (totalLength != response.size) return null
-
-            if (crc8(response, 0, 3) != (response[3].toInt() and 0xFF)) return null
-
-            val expectedCrc16 = crc16(response, 0, totalLength - 2)
-            val actualCrc16 = (response[totalLength - 2].toInt() and 0xFF) or
-                ((response[totalLength - 1].toInt() and 0xFF) shl 8)
-            if (expectedCrc16 != actualCrc16) return null
+            val totalLength = validFrameLength(response, 0)
+            if (totalLength == 0 || totalLength != response.size) return null
 
             if (request.size < 11) return null
 
@@ -473,7 +475,9 @@ class DumlTransport {
      *
      * @return the validated response payload, or null if none arrived
      */
-    fun sendAndAwaitResponse(frame: ByteArray, windowMs: Int = 500, port: Int = PORT, discovery: Boolean = false): ByteArray? {
+    internal fun sendAndAwaitResponse(
+        frame: ByteArray, windowMs: Int = 500, port: Int = PORT, observations: FccRouting.Observations? = null
+    ): ByteArray? {
         var socket: Socket? = null
         try {
             val effectivePort = if (port == PORT) findWorkingPort() else port
@@ -492,11 +496,16 @@ class DumlTransport {
                     if (n < 0) break
                     if (n > 0) {
                         acc.write(buf, 0, n)
-                        DumlBuilder.findResponse(frame, acc.toByteArray(), discovery)?.let { return it }
+                        val bytes = acc.toByteArray()
+                        DumlBuilder.findResponse(frame, bytes, discovery = observations != null)?.let {
+                            observations?.record(bytes)
+                            return it
+                        }
                     }
                 } catch (_: java.net.SocketTimeoutException) { /* read timeout — keep waiting */ }
                   catch (_: IOException) { break /* connection reset — stop reading */ }
             }
+            if (acc.size() > 0) observations?.record(acc.toByteArray())
             return null
         } catch (_: IOException) {
             return null
@@ -715,41 +724,45 @@ class DumlTransport {
         return sendAndAwaitResponse(frame, windowMs)
     }
 
-    /** Probe before writing. Neither an open socket nor unsolicited telemetry selects a profile. */
-    internal fun discoverFccRouting(model: String, log: (String) -> Unit): FccRouting {
+    /** Keep the legacy hold TCP-only. A wireless-only session needs actual routing evidence. */
+    internal fun connectRadio(model: String, log: (String) -> Unit): Boolean =
+        connect() || discoverFccRouting(model, log, wirelessOnly = true).wirelessOnly
+
+    internal fun discoverFccRouting(
+        model: String, log: (String) -> Unit, wirelessOnly: Boolean = false
+    ): FccRouting {
         val builder = DumlBuilder()
         fun inquiry(dst: Int) = builder.buildFrame(DumlFrame(42, 64, 0, 0xb8, dst, EMPTY_BYTES))
         val requests = listOf(inquiry(3), inquiry(0))
+        val wireless = FccRouting.Observations()
         try {
             LocalSocket(LocalSocket.SOCKET_DGRAM).use { socket ->
                 connectRouter(socket, receive = true)
                 for (request in requests) socket.outputStream.write(request)
                 val data = receiveDatagrams(socket, requests, 1200, discovery = true)
+                wireless.record(data)
                 for (request in requests) {
                     val reply = DumlBuilder.findResponse(request, data, discovery = true) ?: continue
-                    val routing = FccRouting.parse(reply, model, viaWlm = true)
-                    if (routing.routed) {
-                        log("Route table received over WLM")
-                        return routing
-                    }
+                    log("Route table received over WLM")
+                    return wireless.result(model, viaWlm = true, reply)
                 }
-                log("WLM: no usable route table; checking TCP")
+                log("WLM: no direct route reply")
             }
         } catch (e: IOException) {
-            log("WLM unavailable (${e.javaClass.simpleName}); checking TCP")
+            log("WLM unavailable (${e.javaClass.simpleName})")
         } catch (_: SecurityException) {
-            log("WLM restricted; checking TCP")
+            log("WLM restricted")
         }
+        val observed = wireless.result(model, viaWlm = true)
+        if (wirelessOnly) return observed
+        val tcp = FccRouting.Observations()
         for (dst in intArrayOf(3, 6, 0)) {
-            val reply = sendAndAwaitResponse(inquiry(dst), 1200, discovery = true) ?: continue
-            val routing = FccRouting.parse(reply, model, viaWlm = false)
-            if (routing.routed) {
-                log("Route table received over TCP $discoveredPort from query to $dst")
-                return routing
-            }
+            val reply = sendAndAwaitResponse(inquiry(dst), 1200, observations = tcp) ?: continue
+            log("Route table received over TCP $discoveredPort from query to $dst")
+            return tcp.result(model, viaWlm = false, reply)
         }
-        log("TCP $discoveredPort: no usable route table")
-        return FccRouting.legacy
+        log("TCP $discoveredPort: no direct route reply")
+        return observed.preferStronger(tcp.result(model, viaWlm = false))
     }
 
     private fun connectRouter(socket: LocalSocket, receive: Boolean) {
@@ -760,6 +773,8 @@ class DumlTransport {
         socket.connect(LocalSocketAddress(WLM_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
         socket.soTimeout = 150
     }
+
+    internal fun writeCellular(frame: ByteArray): Boolean = sendDatagram(frame, 0).first
 
     private fun sendDatagram(frame: ByteArray, windowMs: Int): Pair<Boolean, ByteArray> {
         return try {
