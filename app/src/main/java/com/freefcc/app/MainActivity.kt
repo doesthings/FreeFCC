@@ -75,7 +75,7 @@ class MainActivity : ComponentActivity() {
         // The keepalive runs as a foreground service; Android 13+ hides its
         // notification unless this is granted. The service still runs without
         // it, so this is a transparency prompt, not a functional gate.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        if (!BuildConfig.CELLULAR_BENCH && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
@@ -104,6 +104,10 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AppRoot(viewModel: FccViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    if (BuildConfig.CELLULAR_BENCH) {
+        CellularBench(state, viewModel)
+        return
+    }
     val pagerState = rememberPagerState(initialPage = 0) { 5 }
     val scope = rememberCoroutineScope()
 
@@ -565,7 +569,7 @@ private fun LogPage(state: AppState) {
             Text("Activity log", color = TextWhite, fontWeight = FontWeight.Bold, fontSize = 22.sp)
             TextButton(enabled = state.logMessages.isNotEmpty(), onClick = {
                 val log = buildString {
-                    appendLine("FreeFCC ${FccViewModel.APP_VERSION} · ${state.controllerModel} · Android ${Build.VERSION.RELEASE}")
+                    appendLine("FreeFCC ${BuildConfig.VERSION_NAME} · ${state.controllerModel} · Android ${Build.VERSION.RELEASE}")
                     state.logMessages.asReversed().forEach { appendLine(it) }
                 }
                 clipboard.setText(androidx.compose.ui.text.AnnotatedString(log))
@@ -971,6 +975,66 @@ private fun ConnectionPill(state: AppState) {
     }
 }
 
+
+@Composable
+private fun CellularBench(state: AppState, viewModel: FccViewModel) {
+    var showLog by remember { mutableStateOf(false) }
+    var serial by remember(state.aircraftSerial) { mutableStateOf(state.aircraftSerial) }
+    val enable = !state.cellularSession
+    var confirming by remember(serial, enable) { mutableStateOf(false) }
+    val idle = !state.isHardwareBusy && !state.is4gBusy
+    val valid = CellularSession.validSerial(serial)
+    val allowed = idle && valid && state.isConnected && !state.autoFcc && !state.isKeepaliveRunning
+    Column(Modifier.fillMaxSize().background(BgDark).safeDrawingPadding()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("FreeFCC 4G Bench", color = TextWhite, fontSize = 20.sp, modifier = Modifier.weight(1f))
+            TextButton(onClick = { showLog = !showLog }) { Text(if (showLog) "Back to bench" else "Log") }
+        }
+        if (showLog) {
+            LogPage(state)
+            return@Column
+        }
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) benchPanel@{
+            BodyText("Experimental 4G test · Ground only, motors off. Turn off Auto-FCC and Keepalive in the regular app and close it first.", Amber)
+            if (!state.isConnected) {
+                BodyText(if (state.status == "disconnected" && state.message.isNotBlank()) state.message
+                    else "Link the controller and aircraft before connecting.")
+                GlowButton(if (idle) "Connect" else "Connecting…", Cyan, enabled = idle) { viewModel.connect() }
+                return@benchPanel
+            }
+            if (state.fourGLinkMode.isNotBlank()) BodyText(state.fourGLinkMode, Cyan)
+            if (state.fourGMessage.isNotBlank()) BodyText(state.fourGMessage, TextWhite)
+            GlowButton("Check 4G link", Cyan, filled = false, enabled = idle) { viewModel.check4gLink() }
+            DividerLine()
+            Text("Advanced · Single request", color = Amber, fontWeight = FontWeight.Bold)
+            BodyText(if (enable) "Unverified on Mini 5 Pro. No region setup, controller setting changes or automatic retries."
+                else "Session pending. Use the same aircraft to stop it, even if activation was not confirmed.")
+            OutlinedTextField(value = serial, onValueChange = { serial = it.trim().uppercase() },
+                label = { Text("20-character aircraft serial") }, singleLine = true,
+                enabled = idle && !CellularSession.validSerial(state.aircraftSerial),
+                modifier = Modifier.fillMaxWidth(),
+                colors = OutlinedTextFieldDefaults.colors(focusedTextColor = TextWhite, unfocusedTextColor = TextWhite,
+                    disabledTextColor = TextWhite, unfocusedLabelColor = TextGray, disabledLabelColor = TextGray))
+            GlowButton(if (enable) "Send 4G Activation Frames" else "Stop 4G session",
+                if (enable) Amber else Red, enabled = allowed) { confirming = true }
+        }
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text(if (enable) "Send one 4G request?" else "Send one stop request?") },
+            text = { Text("Confirm the aircraft serial ends in ${serial.takeLast(4)}, the aircraft is grounded with motors off, and other radio controls are stopped. This can interrupt the link. Only where permitted. Do not fly during testing.") },
+            confirmButton = {
+                TextButton(enabled = allowed, onClick = {
+                    confirming = false
+                    viewModel.change4g(serial, enable)
+                }) { Text("Confirm ground test") }
+            },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } }
+        )
+    }
+}
 
 @Composable
 private fun CellularControls(state: AppState, viewModel: FccViewModel, serial: String) {

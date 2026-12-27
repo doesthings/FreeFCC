@@ -162,7 +162,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         initialized = true
         val model = try { Build.DEVICE } catch (_: Exception) { "unknown" }
         val cellular = prefs.contains("cellular_aircraft")
-        val autoEnabled = !cellular && prefs.getBoolean("auto_fcc", false)
+        val autoEnabled = !BuildConfig.CELLULAR_BENCH && !cellular && prefs.getBoolean("auto_fcc", false)
         // Sync the keepalive toggle with the persistent flag so the UI is
         // correct after a process restart (e.g. low-memory kill + sticky restart).
         val keepaliveRunning = FccKeepaliveService.isRunningFlagSet(app)
@@ -174,7 +174,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             autoConnectAndApply()
         }
 
-        checkForUpdates()
+        if (!BuildConfig.CELLULAR_BENCH) checkForUpdates()
     }
 
     // --- Auto-FCC ---
@@ -311,6 +311,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     val manualSerial = prefs.getString("manual_aircraft_sn", "").orEmpty()
                     val cachedSerial = prefs.getString("aircraft_serial", "").orEmpty()
                     val shownSerial = when {
+                        BuildConfig.CELLULAR_BENCH -> serial
                         serial.isNotEmpty() -> serial
                         manualSerial.isNotEmpty() -> manualSerial
                         else -> cachedSerial
@@ -602,6 +603,9 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             state.autoFcc || FccKeepaliveService.isRunningFlagSet(app) -> "Turn off Auto-FCC and Keepalive first."
             !CellularSession.validSerial(serial) -> "Enter the full 20-character serial."
             owner != null && owner != serial -> "Use the aircraft serial that started this session."
+            BuildConfig.CELLULAR_BENCH && enable && owner != null -> "Stop the existing bench session first."
+            BuildConfig.CELLULAR_BENCH && CellularSession.validSerial(state.aircraftSerial) &&
+                state.aircraftSerial != serial -> "Serial does not match the connected aircraft."
             !enable && owner == null -> "No 4G session to stop."
             else -> null
         }
@@ -615,7 +619,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         }
         val action = if (enable) "on" else "off"
         update { copy(is4gBusy = true, fourGMessage = "Checking 4G prerequisites…", fourGLinkMode = "") }
-        log("4G $action requested")
+        log(if (BuildConfig.CELLULAR_BENCH) "Bench: single 4G $action request" else "4G $action requested")
         runOnIO {
             try {
                 if (!transport.isRouterReachable()) {
@@ -632,7 +636,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                         fccDetail = "", regionReadback = "", appliedVia = "", lastAckSummary = "",
                         status = "connected", fourGMessage = "Changing 4G link…") }
                 })
-                val result = session.change(serial, enable)
+                val result = session.change(serial, enable, requestOnly = BuildConfig.CELLULAR_BENCH)
                 val text = ApplyPolicy.describeLinkMode(result.mode)
                 update { copy(fourGLinkMode = text, fourGMessage = result.message) }
                 log("4G $action: $text · ${result.message}")

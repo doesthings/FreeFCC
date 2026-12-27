@@ -32,6 +32,57 @@ class CellularSessionTest {
     private var held = false
     private val session = CellularSession(link, { held = it }, { pauses += it })
 
+    @Test fun benchSendsOneRequestPerActionWithoutTouchingSettingsOrRegion() = runBlocking {
+        val benchLink = object : CellularLink by link {
+            override fun readSetting(): String = error("Bench must not access the controller setting")
+            override fun setSetting(value: String): Boolean = error("Bench must not change the controller setting")
+        }
+        val bench = CellularSession(benchLink, { held = it }, { pauses += it })
+        assertTrue(bench.change(serial, true, requestOnly = true).verified)
+        assertTrue(held)
+        assertEquals(1, frames.size)
+        assertTrue(bench.change(serial, false, requestOnly = true).verified)
+        assertFalse(held)
+        assertEquals(2, frames.size)
+        frames.forEachIndexed { index, frame ->
+            assertEquals(frame.size, DumlBuilder.validFrameLength(frame, 0))
+            assertArrayEquals(byteArrayOf(2, -18), frame.copyOfRange(4, 6))
+            assertArrayEquals(byteArrayOf(0,81,26,0,0,if (index == 0) 1 else 0), frame.copyOfRange(8,14))
+            assertEquals(serial, String(frame, 14, frame.size - 16, Charsets.US_ASCII))
+        }
+    }
+
+    @Test fun benchRejectsInvalidPrerequisitesAndNeverRetriesUnconfirmedWrites() = runBlocking {
+        assertFalse(session.change("WA341", true, requestOnly = true).verified)
+        for (m in listOf(WlmProbe.LinkMode.UNKNOWN, WlmProbe.LinkMode.TRANSITIONAL)) {
+            mode = m
+            assertFalse(session.change(serial, true, requestOnly = true).verified)
+        }
+        mode = WlmProbe.LinkMode.HYBRID
+        assertTrue(session.change(serial, true, requestOnly = true).verified)
+        assertTrue(frames.isEmpty())
+        assertFalse(held)
+        mode = WlmProbe.LinkMode.SDR
+        switchMode = false
+        assertFalse(session.change(serial, true, requestOnly = true).verified)
+        assertTrue(held)
+        assertEquals(1, frames.size)
+        mode = WlmProbe.LinkMode.HYBRID
+        assertFalse(session.change(serial, false, requestOnly = true).verified)
+        assertTrue(held)
+        assertEquals(2, frames.size)
+    }
+
+    @Test fun benchInterruptedWriteCanStillBeStopped() = runBlocking {
+        failAt = 1
+        assertFalse(session.change(serial, true, requestOnly = true).verified)
+        assertTrue(held)
+        assertEquals(1, frames.size)
+        assertTrue(session.change(serial, false, requestOnly = true).verified)
+        assertFalse(held)
+        assertEquals(0, frames.last()[13].toInt())
+    }
+
     @Test fun activationAndStopUseOnlyTargetedRequestsAndActualSerial() = runBlocking {
         assertTrue(session.change(serial, true).verified)
         assertTrue(held)

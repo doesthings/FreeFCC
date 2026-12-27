@@ -38,7 +38,7 @@ internal class ControllerCellularLink(private val transport: DumlTransport) : Ce
     }
 }
 
-/** One explicitly requested WA341 operation. Never schedules autonomous radio writes. */
+/** One explicitly confirmed operation. Never schedules autonomous radio writes. */
 internal class CellularSession(
     private val link: CellularLink,
     private val holdFcc: (Boolean) -> Unit,
@@ -50,7 +50,7 @@ internal class CellularSession(
         fun validSerial(value: String) = value.length == 20 && value.all { it in '0'..'9' || it in 'A'..'Z' }
     }
 
-    suspend fun change(serial: String, enable: Boolean): Result {
+    suspend fun change(serial: String, enable: Boolean, requestOnly: Boolean = false): Result {
         if (!validSerial(serial)) return Result(false, WlmProbe.LinkMode.UNKNOWN, "Check the 20-character aircraft serial.")
         val before = link.readMode()
         fun stopped(reason: String) = Result(false, before, reason)
@@ -58,6 +58,10 @@ internal class CellularSession(
             return stopped("Wait for a stable SDR or HYBRID reading, then retry. Nothing sent.")
         }
         if (enable && before == WlmProbe.LinkMode.HYBRID) return Result(true, before, "Already HYBRID. Nothing sent.")
+        if (requestOnly) {
+            holdFcc(true)
+            return sendAndVerify(DumlBuilder(), serial, enable, requestOnly = true)
+        }
         val initial = link.readSetting()
         if (!enable && before == WlmProbe.LinkMode.SDR && (initial.isEmpty() || initial == "0")) {
             holdFcc(false)
@@ -67,10 +71,6 @@ internal class CellularSession(
         // Check write permission before touching the region. Never guess after a denied setting.
         if (!link.setSetting(initial)) return stopped("Controller denied link control. Nothing sent.")
         val builder = DumlBuilder()
-        val payload = ByteArray(23)
-        payload[2] = if (enable) 1 else 0
-        serial.toByteArray(Charsets.US_ASCII).copyInto(payload, 3)
-        val request = builder.buildFrame(DumlFrame(2, 0, 81, 26, 238, payload))
         holdFcc(true)
         if (enable) {
             val region = byteArrayOf(67,78,0,0,67,78,0,0,1,0)
@@ -91,7 +91,17 @@ internal class CellularSession(
         }
         if (initial == "0" && !link.setSetting("1")) return stopped("Link control failed. Check the radio region before flight.")
         pause(2000)
-        val count = if (enable) 3 else 1
+        return sendAndVerify(builder, serial, enable, requestOnly = false)
+    }
+
+    private suspend fun sendAndVerify(
+        builder: DumlBuilder, serial: String, enable: Boolean, requestOnly: Boolean
+    ): Result {
+        val payload = ByteArray(23)
+        payload[2] = if (enable) 1 else 0
+        serial.toByteArray(Charsets.US_ASCII).copyInto(payload, 3)
+        val request = builder.buildFrame(DumlFrame(2, 0, 81, 26, 238, payload))
+        val count = if (enable && !requestOnly) 3 else 1
         repeat(count) { index ->
             if (!link.write(request)) return Result(false, link.readMode(), "4G request interrupted. Check the link and region before flight.")
             if (index + 1 < count) pause(2010)
@@ -105,9 +115,11 @@ internal class CellularSession(
         }
         if (mode != target) return Result(false, mode, "4G change not confirmed. Check the link and radio region before flight.")
         if (!enable) {
-            if (!link.setSetting("0")) return Result(false, mode, "SDR confirmed but link control could not be cleared. Restart and recheck.")
+            if (!requestOnly && !link.setSetting("0")) return Result(false, mode, "SDR confirmed but link control could not be cleared. Restart and recheck.")
             holdFcc(false)
         }
+        if (requestOnly) return Result(true, mode, if (enable) "HYBRID reported. Internet access not verified."
+            else "SDR reported. Bench session ended.")
         return Result(true, mode, if (enable) "HYBRID confirmed. Check signal and region before flight."
             else "SDR confirmed. Turning off 4G does not restore your previous region.")
     }

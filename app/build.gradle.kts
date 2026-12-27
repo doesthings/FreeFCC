@@ -16,6 +16,8 @@ android {
         targetSdk = 35
         versionCode = 28
         versionName = "1.7.1"
+        manifestPlaceholders["appLabel"] = "FreeFCC"
+        buildConfigField("boolean", "CELLULAR_BENCH", "false")
     }
 
     val keystorePropsFile = rootProject.file("keystore.properties")
@@ -51,6 +53,14 @@ android {
     }
 
     buildTypes {
+        create("bench") {
+            signingConfig = signingConfigs.findByName("release")
+            matchingFallbacks += "release"
+            applicationIdSuffix = ".bench"
+            versionNameSuffix = "-bench.1"
+            manifestPlaceholders["appLabel"] = "FreeFCC 4G Bench"
+            buildConfigField("boolean", "CELLULAR_BENCH", "true")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -77,6 +87,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
