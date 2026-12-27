@@ -114,6 +114,46 @@ class FccRoutingTest {
         assertFalse(path.datagram)
     }
 
+    @Test fun partialDirectTableCanUseMissingBroadcastAddressesWithoutOverridingConflicts() {
+        val seen = FccRouting.Observations()
+        seen.record(builder.buildFrame(DumlFrame(3, 128, 0, 184, 31, table)))
+        val partial = table.clone().apply {
+            this[22] = 0
+            this[24] = 9
+            this[40] = 9
+        }
+        val path = seen.result("rc331", true, partial)
+        assertEquals(9, path.destination(9))
+        assertEquals(0x83, path.destination(3))
+        assertEquals(0xf2, path.destination(18))
+        assertEquals(0x26, path.destination(6))
+    }
+
+    @Test fun tableOnEitherLinkBeatsPassiveAddressesAndDirectReplyComesFirst() {
+        val passive = FccRouting.Observations().apply { record(telemetry(0x69) + telemetry(0x69)) }
+        val advertised = FccRouting.Observations().apply {
+            record(builder.buildFrame(DumlFrame(3, 128, 0, 184, 31, table)))
+        }
+        val wireless = passive.result("rc331", true)
+        val tcp = advertised.result("rc331", false)
+        assertSame(tcp, wireless.preferStronger(tcp))
+        assertSame(wireless, wireless.preferStronger(FccRouting.legacy))
+        val direct = parse(table, "rc331", false)
+        val broadcast = advertised.result("rc331", true)
+        assertSame(direct, broadcast.preferStronger(direct))
+        assertSame(broadcast, broadcast.preferStronger(tcp))
+        assertSame(broadcast, broadcast.preferStronger(passive.result("rc331", false)))
+    }
+
+    @Test fun wirelessOnlyNeedsUsableRouteAndNeverFallsBackToTcp() {
+        assertFalse(FccRouting.legacy.wirelessOnly)
+        assertFalse(parse(table, "rm510", true).wirelessOnly)
+        assertFalse(parse(table, "RM700", true).wirelessOnly)
+        assertFalse(parse(table, "rc331", false).wirelessOnly)
+        assertFalse(FccRouting.legacy.forMode(FccMode.NEW_FW, "rc331", true).wirelessOnly)
+        assertTrue(parse(table, "rc331", true).wirelessOnly)
+    }
+
     @Test fun forcedNewFirmwareUsesLinkTimingEvenWithoutRoutes() {
         val legacy = FccRouting.legacy
         assertSame(legacy, legacy.forMode(FccMode.AUTO, "rc331", true))

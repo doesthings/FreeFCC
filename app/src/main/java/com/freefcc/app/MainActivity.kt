@@ -38,6 +38,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -222,11 +226,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                         )
                     }
                     Spacer(Modifier.height(12.dp))
-                    BodyText(
-                        if (state.fourGMessage.isNotEmpty()) state.fourGMessage
-                        else "Check the current cellular link. Turn on Enhanced Transmission in DJI Fly first.",
-                        TextGray
-                    )
+                    BodyText("Use only on the ground with motors off. Monitoring reads link status without activating 4G.")
                     if (state.fourGLinkMode.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         Text(
@@ -239,14 +239,12 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
 
                     Spacer(Modifier.height(16.dp))
 
-                    // Aircraft serial — shown and used for diagnostics only. Auto-detect
-                    // (active query, then telemetry) or type it in if detection fails.
                     var serialField by remember(state.aircraftSerial, state.manualSerial) {
                         mutableStateOf(state.manualSerial.ifEmpty { state.aircraftSerial })
                     }
                     OutlinedTextField(
                         value = serialField,
-                        onValueChange = { serialField = it.trim() },
+                        onValueChange = { serialField = it.trim().uppercase() },
                         label = { Text("Aircraft serial") },
                         placeholder = { Text("auto-detected, or type it") },
                         singleLine = true,
@@ -282,6 +280,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                         if (state.is4gBusy) "Checking 4G link…" else "Check 4G link",
                         Amber, filled = false, enabled = !state.isHardwareBusy && !state.is4gBusy
                     ) { viewModel.check4gLink() }
+                    CellularControls(state, viewModel, serialField)
                 }
                 Spacer(Modifier.height(16.dp))
             }
@@ -378,6 +377,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                 Spacer(Modifier.width(16.dp))
                 Switch(
                     checked = state.autoFcc,
+                    enabled = !state.cellularSession && !state.is4gBusy,
                     onCheckedChange = { viewModel.toggleAutoFcc() },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Cyan,
@@ -499,7 +499,7 @@ private fun DiagnosticCard(state: AppState, viewModel: FccViewModel) {
             }
             else -> GlowButton(
                 "Run FCC Diagnostic", Cyan, filled = false,
-                enabled = !state.isHardwareBusy
+                enabled = !state.isHardwareBusy && !state.cellularSession
             ) { viewModel.runFccDiagnostic() }
         }
 
@@ -972,10 +972,84 @@ private fun ConnectionPill(state: AppState) {
 }
 
 
+@Composable
+private fun CellularControls(state: AppState, viewModel: FccViewModel, serial: String) {
+    var monitoring by remember { mutableStateOf(false) }
+    var setup by remember { mutableStateOf(false) }
+    var confirm by remember(serial) { mutableStateOf<Boolean?>(null) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(monitoring, lifecycle) {
+        if (monitoring) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                viewModel.check4gLink(monitor = true)
+                delay(10_000)
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Monitor while open", color = TextWhite, modifier = Modifier.weight(1f))
+        Switch(checked = monitoring, onCheckedChange = { monitoring = it })
+    }
+    TextButton(onClick = { setup = !setup }) { Text(if (setup) "Hide setup" else "SIM and APN setup") }
+    if (setup) {
+        BodyText("Fit a supported dongle and active data SIM. In the flight app, open Enhanced Transmission and check the dongle status. If APN settings are available, use the APN and credentials from your carrier. Recheck the link here. Never post SIM or APN credentials.")
+        Spacer(Modifier.height(8.dp))
+        GlowButton("Open flight app", Cyan, filled = false) { viewModel.launchDjiFly() }
+    }
+    Spacer(Modifier.height(12.dp))
+    DividerLine()
+    Spacer(Modifier.height(12.dp))
+    Text("Experimental · WA341 only", color = Amber, fontWeight = FontWeight.Bold)
+    if (state.fourGMessage.isNotBlank()) {
+        BodyText(state.fourGMessage, if (state.is4gBusy) Cyan else TextWhite)
+        Spacer(Modifier.height(6.dp))
+    }
+    val valid = CellularSession.validSerial(serial)
+    val conflict = state.autoFcc || state.isKeepaliveRunning
+    BodyText(when {
+        conflict -> "Turn off Keepalive and Auto-FCC before changing 4G."
+        !valid -> "Enter the aircraft’s 20-character serial above. A model code is not enough."
+        state.cellularSession -> "FCC paused. Use the same aircraft to stop this session. Check the region before flight."
+        else -> "Activation changes the radio region to CN. Stopping 4G does not restore the previous region."
+    })
+    val enabled = valid && !conflict && !state.isHardwareBusy && !state.is4gBusy
+    Spacer(Modifier.height(10.dp))
+    GlowButton(when {
+        state.is4gBusy -> "Working…"
+        state.cellularSession -> "Retry 4G"
+        else -> "Turn 4G on"
+    }, Amber,
+        filled = false, enabled = enabled) { confirm = true }
+    if (state.cellularSession) {
+        Spacer(Modifier.height(8.dp))
+        GlowButton("Turn 4G off", Red, filled = false, enabled = enabled) { confirm = false }
+    }
+    confirm?.let { turnOn ->
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            title = { Text(if (turnOn) "Test 4G on WA341?" else "Stop 4G on WA341?") },
+            text = {
+                Text("Confirm this is a WA341 with an active dongle, serial ending ${serial.takeLast(4)}, on the ground with motors off. " +
+                    (if (turnOn) "This changes the radio region to CN and can interrupt the link. Use only where permitted."
+                    else "This can interrupt the link. It does not restore the earlier region.") +
+                    " Check the radio before flight.")
+            },
+            confirmButton = {
+                TextButton(enabled = enabled, onClick = {
+                    confirm = null
+                    viewModel.change4g(serial, turnOn)
+                }) { Text(if (turnOn) "Confirm 4G on" else "Confirm 4G off") }
+            },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } }
+        )
+    }
+}
+
 /** Keepalive toggle. Shown whenever connected so it can always be stopped. */
 @Composable
 private fun KeepaliveRow(state: AppState, viewModel: FccViewModel) {
-    if (!state.isKeepaliveRunning && (state.fccPath != FccPath.LEGACY || state.fccMode != FccMode.AUTO)) {
+    if (!state.isKeepaliveRunning && (state.wirelessOnly || state.cellularSession ||
+            state.fccPath != FccPath.LEGACY || state.fccMode != FccMode.AUTO)) {
         return
     }
     Row(
@@ -1027,6 +1101,7 @@ private fun RadioStatus(state: AppState) {
         state.isRunningDiagnostic -> "Diagnosing…"
         busy -> "Working…"
         !state.isConnected -> "Not connected"
+        state.cellularSession -> "FCC paused"
         verified -> if (state.isFccEnabled) "FCC" else "CE"
         state.fccOutcome == "failed" -> "Switch failed"
         state.fccOutcome.isNotEmpty() -> "Unverified"
@@ -1042,12 +1117,13 @@ private fun RadioStatus(state: AppState) {
         when {
             busy -> BodyText(if (state.isRunningDiagnostic) "Waiting for individual replies." else state.message)
             !state.isConnected -> BodyText(state.message.ifEmpty { "Power on the aircraft and link it to this controller." })
+            state.cellularSession -> BodyText("Check the 4G panel below. Stop that session before applying FCC.", Amber)
             verified -> BodyText("Radio reports ${state.regionReadback}. Check the transmission graph before flight.")
             state.fccOutcome == "failed" -> BodyText(state.message)
             state.fccOutcome.isNotEmpty() -> BodyText(state.fccDetail)
             else -> BodyText("FreeFCC will check for firmware routes before sending.")
         }
-        if (state.isConnected && !busy) {
+        if (state.isConnected && !busy && !state.cellularSession) {
             BodyText(when (state.fccMode) {
                 FccMode.AUTO -> "Auto uses detected routes or the original TCP sequence."
                 FccMode.NEW_FW -> "New FW uses 21 frames per round, even without a route reply. No CE reset or hold."
@@ -1068,7 +1144,7 @@ private fun RadioStatus(state: AppState) {
 private fun RadioActions(state: AppState, viewModel: FccViewModel) {
     val enabled = !state.isHardwareBusy
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (state.isConnected && !state.isBusy) {
+        if (state.isConnected && !state.isBusy && !state.cellularSession) {
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(BgDark).padding(3.dp)) {
                 for (mode in FccMode.entries) {
                     val selected = state.fccMode == mode
@@ -1089,6 +1165,7 @@ private fun RadioActions(state: AppState, viewModel: FccViewModel) {
         when {
             state.isBusy -> ProgressDisplay(state.busyProgress, "")
             !state.isConnected -> GlowButton("Connect", Cyan, enabled = enabled) { viewModel.connect() }
+            state.cellularSession -> BodyText(state.fourGMessage.ifEmpty { "Check the radio region before flight." })
             state.isFccEnabled -> {
                 GlowButton("Re-Apply FCC", Cyan, enabled = enabled) { viewModel.enableFcc() }
                 if (state.fccPath == FccPath.ROUTED) {

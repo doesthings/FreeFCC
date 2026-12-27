@@ -31,7 +31,7 @@ A free and open-source Android app that switches the radio region on DJI smart c
 | Feature | Description |
 |---------|-------------|
 | **FCC Unlock** | Sends the FCC frame set over the controller's DUML proxy, then reads the region back. Shows "verified" when the radio confirms FCC |
-| **4G Link Status** | Reads whether the 4G (Cellular Dongle 2) link is active. Turn 4G on in DJI Fly; FreeFCC no longer sends its own 4G frames (see the v1.6.1 notes) |
+| **4G** | Read and monitor the cellular link. Experimental manual on/off for WA341 only; activation changes the region to CN. |
 | **LED Control** | Turn aircraft arm LEDs on or off (requires DJI Fly running with aircraft connected) |
 | **Device Info + FCC Diagnostic** | Queries the controller for hardware and firmware version; the Info tab also has a diagnostic that produces a copyable per-frame report for bug reports |
 | **Auto-FCC** | Toggle to automatically connect and apply FCC every time the app opens |
@@ -56,7 +56,7 @@ FreeFCC runs on Android 7.1 (API 25) and newer.
 
 On controllers that already have a working package installer, you can install the APK directly. On an RC 2 without one, sideload the helper apps from the SD card as described in [Install Guide](#install-guide) — you need both the APK and (where required) the helpers.
 
-> **Firmware testing:** Version 1.7.0 adds experimental route discovery for newer firmware, including **01.00.0900** (Mini 5 Pro, Avata 360) and **01.00.1000** (Mavic 4 Pro). Physical radio behavior is not confirmed. Test only where permitted, on the ground with motors off. Check the transmission graph independently. Please include your aircraft model, firmware and **Info → FCC Diagnostic** report in [#94](https://github.com/doesthings/FreeFCC/issues/94). The diagnostic sends one round of commands.
+> **Firmware testing:** Version 1.7.1 adds experimental route discovery for newer firmware, including **01.00.0900** (Mini 5 Pro, Avata 360) and **01.00.1000** (Mavic 4 Pro). Physical radio behavior is not confirmed. Test only where permitted, on the ground with motors off. Check the transmission graph independently. Please include your aircraft model, firmware and selected path in [#94](https://github.com/doesthings/FreeFCC/issues/94). **Info → FCC Diagnostic** sends one round of commands.
 
 
 ## Compatibility
@@ -93,7 +93,7 @@ FCC / LED / 4G below is as reported by users on the listed combinations with a s
 | DJI Inspire 3 | Yes | Not tested | Yes — Cellular Dongle 2 | FCC reported working |
 | DJI Matrice 4T | Yes | Not tested | Yes — Cellular Dongle 2 (per DJI's listed compatibility) | Reported working |
 
-The 4G column is DJI's own Cellular Dongle 2 support. 4G is turned on in DJI Fly; FreeFCC only reports whether the link is up.
+The 4G column describes dongle compatibility, not verified activation in FreeFCC. The experimental controls are for WA341 only.
 
 Tested on DJI RC 2 firmware v10.00.0700 and DJI RC Pro 2. Older aircraft firmware works; the newer aircraft firmware versions in the warning above may ignore the switch even though every frame is acknowledged.
 
@@ -155,7 +155,7 @@ Swipe from the right edge to open ATV Launcher. Open the Files app, find your fo
 1. Power on the drone and link it to the controller
 2. Open FreeFCC and tap **Connect**
 3. With motors off, start with **Auto** and tap **Enable FCC Mode**. If the result is unverified, **New FW** uses the full 21-frame sequence at link-specific timing even without a route reply. **Compact** uses five frames per round. Selecting a mode does not send anything until you apply or run the diagnostic. Only legacy TCP uses the 2-second hold.
-4. For 4G: turn it on in DJI Fly. **Check 4G link** in FreeFCC shows whether the radio reports the 4G (HYBRID) link.
+4. **Check 4G link** reads the radio. **Monitor while open** checks every 10 seconds without sending activation commands. Read the [4G precautions](#4g) before using experimental controls.
 5. To stop on a legacy link, tap **Stop FCC Mode**. On routed links there is no confirmed CE reset command. Power down the aircraft and controller, then verify the region on restart before flying.
 6. For LED: tap **LED ON** or **LED OFF** (requires DJI Fly running with aircraft connected)
 7. The **Info** tab lets you query the controller's hardware and firmware version and run the **FCC Diagnostic**, which produces a copyable per-frame report (ACK / rejected / no reply, with result codes) for bug reports
@@ -230,7 +230,11 @@ CE restore (`ce_restore.json`) sends the RADIO reset-to-default frame (`06:72`, 
 
 ### 4G
 
-Earlier versions had a "4G activation" button that wrote the same payload to all 128 command IDs of the wireless-link command set (`51:00`–`51:7F`). Those IDs include link-mode switching, routing and test commands. It was never confirmed to activate 4G on any hardware, and there is a report of unexpected aircraft behaviour right after using it. v1.6.1 removes it. FreeFCC now only *reads* the link mode (SDR / transitioning / HYBRID); turn 4G on in DJI Fly.
+**Experimental, not verified on hardware. WA341 only.** Activation changes the region to CN and can interrupt the link. Stopping 4G does **not** restore the previous region. Only use it where permitted, on the ground with motors off. Do not fly until you have independently checked the radio region and link. If you cannot confirm your model code, use the status check only.
+
+Fit a supported dongle and active SIM, and follow **SIM and APN setup**. Turn off Auto-FCC and Keepalive, check the full 20-character aircraft serial, and confirm the requested action. The app requires a readable link, a writable controller link setting and the wireless router. It sends a targeted request, not the old command sweep. Only a HYBRID reading confirms a cellular link; it does not guarantee internet access.
+
+Use **Turn 4G off** with the same aircraft to end the session. FCC stays paused during an incomplete session. Check the radio again after any interruption. Monitoring never reactivates 4G or writes in the background.
 
 ### Profile Format
 

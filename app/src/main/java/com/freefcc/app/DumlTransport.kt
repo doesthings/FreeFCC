@@ -724,8 +724,13 @@ class DumlTransport {
         return sendAndAwaitResponse(frame, windowMs)
     }
 
-    /** Prefer correlated replies. Use only evidence gathered on this attempt for fallback. */
-    internal fun discoverFccRouting(model: String, log: (String) -> Unit): FccRouting {
+    /** Keep the legacy hold TCP-only. A wireless-only session needs actual routing evidence. */
+    internal fun connectRadio(model: String, log: (String) -> Unit): Boolean =
+        connect() || discoverFccRouting(model, log, wirelessOnly = true).wirelessOnly
+
+    internal fun discoverFccRouting(
+        model: String, log: (String) -> Unit, wirelessOnly: Boolean = false
+    ): FccRouting {
         val builder = DumlBuilder()
         fun inquiry(dst: Int) = builder.buildFrame(DumlFrame(42, 64, 0, 0xb8, dst, EMPTY_BYTES))
         val requests = listOf(inquiry(3), inquiry(0))
@@ -741,13 +746,15 @@ class DumlTransport {
                     log("Route table received over WLM")
                     return wireless.result(model, viaWlm = true, reply)
                 }
-                log("WLM: no direct route reply; checking TCP")
+                log("WLM: no direct route reply")
             }
         } catch (e: IOException) {
-            log("WLM unavailable (${e.javaClass.simpleName}); checking TCP")
+            log("WLM unavailable (${e.javaClass.simpleName})")
         } catch (_: SecurityException) {
-            log("WLM restricted; checking TCP")
+            log("WLM restricted")
         }
+        val observed = wireless.result(model, viaWlm = true)
+        if (wirelessOnly) return observed
         val tcp = FccRouting.Observations()
         for (dst in intArrayOf(3, 6, 0)) {
             val reply = sendAndAwaitResponse(inquiry(dst), 1200, observations = tcp) ?: continue
@@ -755,8 +762,7 @@ class DumlTransport {
             return tcp.result(model, viaWlm = false, reply)
         }
         log("TCP $discoveredPort: no direct route reply")
-        val observed = wireless.result(model, viaWlm = true)
-        return if (observed.routed) observed else tcp.result(model, viaWlm = false)
+        return observed.preferStronger(tcp.result(model, viaWlm = false))
     }
 
     private fun connectRouter(socket: LocalSocket, receive: Boolean) {
@@ -767,6 +773,8 @@ class DumlTransport {
         socket.connect(LocalSocketAddress(WLM_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
         socket.soTimeout = 150
     }
+
+    internal fun writeCellular(frame: ByteArray): Boolean = sendDatagram(frame, 0).first
 
     private fun sendDatagram(frame: ByteArray, windowMs: Int): Pair<Boolean, ByteArray> {
         return try {

@@ -7,9 +7,15 @@ class FccRouting private constructor(
     private val indices: IntArray?,
     val datagram: Boolean,
     val compact: Boolean = false,
-    private val source: String = "reply",
+    private val source: Source = Source.NONE,
+    private val supplemented: Boolean = false,
     private val newFirmware: Boolean = false
 ) {
+    private enum class Source { NONE, OBSERVED, BROADCAST, REPLY }
+
+    internal val wirelessOnly get() = datagram && indices != null
+    internal fun preferStronger(other: FccRouting) = if (other.source > source) other else this
+
     val routed get() = indices != null || newFirmware
     val frameDelay get() = if (datagram) 50L else 150L
     val roundDelay get() = if (datagram) 150L else 400L
@@ -28,14 +34,15 @@ class FccRouting private constructor(
             else -> "Routed $link"
         }
         if (indices == null) return if (this === legacy) "Legacy TCP (no applicable routes)" else "$label · default addresses"
-        return "$label · $source: " + indices.indices.filter { indices[it] > 0 }
+        val evidence = source.name.lowercase() + if (supplemented) " + observed" else ""
+        return "$label · $evidence: " + indices.indices.filter { indices[it] > 0 }
             .joinToString { "%02x→%02x".format(it, destination(it)) }
     }
 
     fun forMode(mode: FccMode, model: String, wlmAvailable: Boolean): FccRouting {
         if (mode == FccMode.AUTO) return this
         return FccRouting(indices, wlmAvailable && !tcpOnly(model), mode == FccMode.COMPACT,
-            source, newFirmware = mode == FccMode.NEW_FW)
+            source, supplemented, newFirmware = mode == FccMode.NEW_FW)
     }
 
     /** One discovery window, one link. A directed reply is never treated as a broadcast table. */
@@ -78,9 +85,11 @@ class FccRouting private constructor(
 
         fun result(model: String, viaWlm: Boolean, reply: ByteArray? = null): FccRouting {
             val direct = reply?.let { decode(it) }
-            val routes = direct ?: broadcast?.clone() ?: IntArray(32)
+            val advertised = broadcast
+            val routes = direct ?: advertised?.clone() ?: IntArray(32)
             var observed = false
             for (type in FCC_TARGETS) {
+                if (routes[type] == 0 && advertised != null) routes[type] = advertised[type]
                 if (routes[type] == 0 && confirmed[type] && senders[type] > 0) {
                     routes[type] = senders[type]
                     observed = true
@@ -88,12 +97,12 @@ class FccRouting private constructor(
             }
             if (FCC_TARGETS.none { routes[it] > 0 }) return legacy
             val source = when {
-                direct != null -> "reply"
-                broadcast != null -> "broadcast"
-                else -> return FccRouting(routes, viaWlm && !tcpOnly(model), source = "observed")
+                direct != null -> Source.REPLY
+                advertised != null -> Source.BROADCAST
+                else -> Source.OBSERVED
             }
-            return FccRouting(routes, viaWlm && !tcpOnly(model),
-                source = if (observed) "$source + observed" else source)
+            return FccRouting(routes, viaWlm && !tcpOnly(model), source = source,
+                supplemented = observed && source != Source.OBSERVED)
         }
     }
 
@@ -109,7 +118,6 @@ class FccRouting private constructor(
         }
 
         internal fun hasRoutes(data: ByteArray) = decode(data) != null
-
 
         /** General 0xB8: 8-byte header, length-delimited groups, then variable host records. */
         private fun decode(data: ByteArray): IntArray? {
