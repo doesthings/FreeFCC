@@ -207,14 +207,21 @@ class DumlBuilder {
          *
          * @return the matching response payload, or null if none was found
          */
-        fun findResponse(request: ByteArray, data: ByteArray): ByteArray? {
+        fun findResponse(request: ByteArray, data: ByteArray, discovery: Boolean = false): ByteArray? {
             var i = 0
             while (i + 13 <= data.size) {
                 if (data[i] == 0x55.toByte()) {
                     val len = (data[i + 1].toInt() and 0xFF) or ((data[i + 2].toInt() and 0x03) shl 8)
                     if (len >= 13 && i + len <= data.size) {
-                        val payload = validateResponse(request, data.copyOfRange(i, i + len))
-                        if (payload != null) return payload
+                        // Only a route inquiry can be answered from an as-yet unknown index.
+                        val sender = data[i + 4]
+                        val expected = if (discovery && request.size >= 13 &&
+                            request[9].toInt() == 0 && request[10] == 0xb8.toByte() &&
+                            (sender.toInt() and 31) == request[5].toInt() && sender != request[5]
+                        ) request.clone().apply { this[5] = sender } else request
+                        val payload = validateResponse(expected, data.copyOfRange(i, i + len))
+                        // An error or empty table can precede a usable reply on the same link.
+                        if (payload != null && (!discovery || FccRouting.hasRoutes(payload))) return payload
                     }
                 }
                 i++
@@ -367,13 +374,14 @@ class DumlTransport {
         readWindowMs: Int = 80,
         port: Int = PORT,
         waitForAck: Boolean = false,
+        datagram: Boolean = false,
         onProgress: (Float) -> Unit = {}
     ): SendReport {
         if (frames.isEmpty()) return SendReport(false, emptyList())
 
         // If port is the default (40009), scan for the actual working port.
         // If port is explicitly set (e.g. 40007 for LED), use it directly.
-        val effectivePort = if (port == PORT) findWorkingPort() else port
+        val effectivePort = if (!datagram && port == PORT) findWorkingPort() else port
 
         // Attempt every frame regardless of earlier failures, but only report
         // success if every single write succeeded — a partial send is a failed
@@ -385,7 +393,11 @@ class DumlTransport {
 
         for (round in 0 until rounds) {
             frames.forEachIndexed { index, frame ->
-                val (written, data) = sendOneFrameCapture(frame, readWindowMs, effectivePort, waitForAck)
+                val (written, data) = if (datagram) {
+                    sendDatagram(frame, if (waitForAck) readWindowMs else 0)
+                } else {
+                    sendOneFrameCapture(frame, readWindowMs, effectivePort, waitForAck)
+                }
                 results.add(written)
                 val ack = DumlBuilder.classifyAck(frame, written, data)
                 acks.add(
@@ -434,17 +446,17 @@ class DumlTransport {
      *
      * @return the region code, or null if the radio did not answer usefully
      */
-    fun readRegion(readWindowMs: Int = 350): String? {
+    fun readRegion(readWindowMs: Int = 350, routing: FccRouting = FccRouting.legacy): String? {
         val builder = DumlBuilder()
         for (payload in listOf(ByteArray(0), byteArrayOf(0xC0.toByte()))) {
             val frame = try {
                 builder.buildFrame(
-                    DumlFrame(sender = 130, cmdType = 32, cmdSet = 7, cmdId = 0x19, dst = 9, payload = payload)
+                    DumlFrame(sender = 130, cmdType = 32, cmdSet = 7, cmdId = 0x19, dst = routing.destination(9), payload = payload)
                 )
             } catch (_: IllegalArgumentException) {
                 continue
             }
-            val reply = sendAndAwaitResponse(frame, readWindowMs) ?: continue
+            val reply = queryRadio(frame, readWindowMs, routing) ?: continue
             ApplyPolicy.parseRegionCode(reply)?.let { return it }
         }
         return null
@@ -461,7 +473,7 @@ class DumlTransport {
      *
      * @return the validated response payload, or null if none arrived
      */
-    fun sendAndAwaitResponse(frame: ByteArray, windowMs: Int = 500, port: Int = PORT): ByteArray? {
+    fun sendAndAwaitResponse(frame: ByteArray, windowMs: Int = 500, port: Int = PORT, discovery: Boolean = false): ByteArray? {
         var socket: Socket? = null
         try {
             val effectivePort = if (port == PORT) findWorkingPort() else port
@@ -473,14 +485,14 @@ class DumlTransport {
             val input = socket.getInputStream()
             val acc = ByteArrayOutputStream()
             val buf = ByteArray(2048)
-            val deadline = System.currentTimeMillis() + windowMs
-            while (System.currentTimeMillis() < deadline && acc.size() < 65536) {
+            val deadline = System.nanoTime() + windowMs * 1_000_000L
+            while (System.nanoTime() < deadline && acc.size() < 65536) {
                 try {
                     val n = input.read(buf)
                     if (n < 0) break
                     if (n > 0) {
                         acc.write(buf, 0, n)
-                        DumlBuilder.findResponse(frame, acc.toByteArray())?.let { return it }
+                        DumlBuilder.findResponse(frame, acc.toByteArray(), discovery)?.let { return it }
                     }
                 } catch (_: java.net.SocketTimeoutException) { /* read timeout — keep waiting */ }
                   catch (_: IOException) { break /* connection reset — stop reading */ }
@@ -677,16 +689,9 @@ class DumlTransport {
     }
 
     /**
-     * Fast pre-check for the 4G dongle presence without sending 128 frames.
-     *
-     * Tries to open the abstract-namespace Unix domain socket the 4G module
-     * listens on. If connect() throws immediately (ENOENT/ENOCONN), the dongle
-     * is not attached and 4G activation cannot succeed. This avoids the
-     * 128-frame × 10ms failure loop and gives the user a clear, instant message.
-     *
-     * @return true if the 4G socket is connectable, false if no 4G dongle
+     * A reachable wireless-link router does not prove a cellular link is active.
      */
-    fun is4gDonglePresent(): Boolean {
+    fun isRouterReachable(): Boolean {
         var socket: LocalSocket? = null
         return try {
             socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
@@ -700,6 +705,100 @@ class DumlTransport {
         } finally {
             try { socket?.close() } catch (_: IOException) {}
         }
+    }
+
+    internal fun queryRadio(frame: ByteArray, windowMs: Int, routing: FccRouting): ByteArray? {
+        if (routing.datagram) {
+            val (_, data) = sendDatagram(frame, windowMs)
+            DumlBuilder.findResponse(frame, data)?.let { return it }
+        }
+        return sendAndAwaitResponse(frame, windowMs)
+    }
+
+    /** Probe before writing. Neither an open socket nor unsolicited telemetry selects a profile. */
+    internal fun discoverFccRouting(model: String, log: (String) -> Unit): FccRouting {
+        val builder = DumlBuilder()
+        fun inquiry(dst: Int) = builder.buildFrame(DumlFrame(42, 64, 0, 0xb8, dst, EMPTY_BYTES))
+        val requests = listOf(inquiry(3), inquiry(0))
+        try {
+            LocalSocket(LocalSocket.SOCKET_DGRAM).use { socket ->
+                connectRouter(socket, receive = true)
+                for (request in requests) socket.outputStream.write(request)
+                val data = receiveDatagrams(socket, requests, 1200, discovery = true)
+                for (request in requests) {
+                    val reply = DumlBuilder.findResponse(request, data, discovery = true) ?: continue
+                    val routing = FccRouting.parse(reply, model, viaWlm = true)
+                    if (routing.routed) {
+                        log("Route table received over WLM")
+                        return routing
+                    }
+                }
+                log("WLM: no usable route table; checking TCP")
+            }
+        } catch (e: IOException) {
+            log("WLM unavailable (${e.javaClass.simpleName}); checking TCP")
+        } catch (_: SecurityException) {
+            log("WLM restricted; checking TCP")
+        }
+        for (dst in intArrayOf(3, 6, 0)) {
+            val reply = sendAndAwaitResponse(inquiry(dst), 1200, discovery = true) ?: continue
+            val routing = FccRouting.parse(reply, model, viaWlm = false)
+            if (routing.routed) {
+                log("Route table received over TCP $discoveredPort from query to $dst")
+                return routing
+            }
+        }
+        log("TCP $discoveredPort: no usable route table")
+        return FccRouting.legacy
+    }
+
+    private fun connectRouter(socket: LocalSocket, receive: Boolean) {
+        if (receive) {
+            val name = "freefcc.${android.os.Process.myPid()}.${System.nanoTime()}"
+            socket.bind(LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT))
+        }
+        socket.connect(LocalSocketAddress(WLM_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
+        socket.soTimeout = 150
+    }
+
+    private fun sendDatagram(frame: ByteArray, windowMs: Int): Pair<Boolean, ByteArray> {
+        return try {
+            LocalSocket(LocalSocket.SOCKET_DGRAM).use { socket ->
+                connectRouter(socket, receive = windowMs > 0)
+                socket.outputStream.write(frame)
+                true to if (windowMs > 0) receiveDatagrams(socket, listOf(frame), windowMs) else EMPTY_BYTES
+            }
+        } catch (_: IOException) {
+            false to EMPTY_BYTES
+        } catch (_: SecurityException) {
+            false to EMPTY_BYTES
+        }
+    }
+
+    private fun receiveDatagrams(
+        socket: LocalSocket, requests: List<ByteArray>, windowMs: Int, discovery: Boolean = false
+    ): ByteArray {
+        val data = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        val deadline = System.nanoTime() + windowMs * 1_000_000L
+        while (data.size() < 65536) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0) break
+            val n = try {
+                // Some Android builds surface a datagram timeout as a plain IOException.
+                socket.soTimeout = (remaining / 1_000_000L).toInt().coerceAtLeast(1)
+                socket.inputStream.read(buf)
+            } catch (_: java.net.SocketTimeoutException) {
+                continue
+            } catch (_: IOException) {
+                break
+            }
+            if (n <= 0) break
+            data.write(buf, 0, n)
+            val bytes = data.toByteArray()
+            if (requests.any { DumlBuilder.findResponse(it, bytes, discovery) != null }) return bytes
+        }
+        return data.toByteArray()
     }
 
     // --- Internal helpers ---
@@ -775,7 +874,7 @@ class DumlTransport {
         const val PORT_ALT_2 = 8902
         const val PORT_ALT_3 = 8903
         const val PORT_ALT_4 = 8904
-        /** The 4G module's wireless-link datagram endpoint (presence check only). */
+        /** Local wireless-link router. */
         private const val WLM_ABSTRACT = "/duss/mb/0x205"
 
         /** TCP connect timeout for all socket opens to the DUML proxy. */

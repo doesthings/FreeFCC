@@ -34,20 +34,22 @@ object Profiles {
         val readWindowMs: Int,
         val needsResponse: Boolean,
         val port: Int,
-        val frames: List<ByteArray>
+        val frames: List<ByteArray>,
+        val routing: FccRouting = FccRouting.legacy
     )
 
     /** Loads a static profile (FCC, CE restore, LED, device info) from a JSON asset. */
-    fun load(context: Context, fileName: String): Profile {
+    fun load(context: Context, fileName: String, routing: FccRouting = FccRouting.legacy): Profile {
         val json = readAsset(context, "profiles/$fileName")
         val obj = JSONObject(json)
 
         val sender = obj.getInt("sender")
         val cmdType = obj.getInt("cmd_type")
         val rounds = obj.getInt("rounds")
-        val interFrame = obj.optLong("inter_frame_delay_ms", 0)
-        val interRound = obj.optLong("inter_round_delay_ms", 0)
-        val readWindow = obj.optInt("read_window_ms", 80)
+        val useLinkTiming = routing.routed || routing.compact
+        val interFrame = if (useLinkTiming) routing.frameDelay else obj.optLong("inter_frame_delay_ms", 0)
+        val interRound = if (useLinkTiming) routing.roundDelay else obj.optLong("inter_round_delay_ms", 0)
+        val readWindow = if (routing.routed) 80 else obj.optInt("read_window_ms", 80)
         val needsResponse = obj.optBoolean("needs_response", false)
         val port = obj.optInt("port", 40009)
         val useWrapper = obj.optBoolean("wrapper", false)
@@ -64,13 +66,13 @@ object Profiles {
                 cmdType = frameCmdType,
                 cmdSet = f.getInt("s"),
                 cmdId = f.getInt("i"),
-                dst = f.getInt("d"),
+                dst = routing.destination(f.getInt("d")),
                 payload = hexToBytes(f.optString("p", ""))
             ))
             if (useWrapper) wrapFrame(inner) else inner
         }
 
-        return Profile(sender, cmdType, rounds, interFrame, interRound, readWindow, needsResponse, port, frames)
+        return Profile(sender, cmdType, rounds, interFrame, interRound, readWindow, needsResponse, port, frames, routing)
     }
 
     // --- Helpers ---

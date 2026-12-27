@@ -64,10 +64,13 @@ data class AppState(
     val fccDetail: String = "",
     val regionReadback: String = "",
     val appliedVia: String = "",
+    val fccPath: FccPath = FccPath.LEGACY,
     // 4G: last link-mode reading from the radio
     val fourGLinkMode: String = "",
     val aircraftFirmware: String = ""
 )
+
+enum class FccPath { LEGACY, COMPACT, ROUTED }
 
 /**
  * Manages all app state and business logic.
@@ -82,7 +85,7 @@ data class AppState(
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val APP_VERSION = "1.6.3"
+        const val APP_VERSION = "1.7.0"
 
         /**
          * How long a user action waits for a background keepalive write to
@@ -133,7 +136,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             log("Manual serial cleared — auto-detection will be used")
         } else {
             update { copy(manualSerial = s, aircraftSerial = s) }
-            log(if (DumlTransport.isValidSerial(s)) "Manual serial set: $s" else "Manual serial set: $s (note: unusual format)")
+            log(if (DumlTransport.isValidSerial(s)) "Manual serial saved" else "Manual serial saved (unusual format)")
         }
     }
 
@@ -236,7 +239,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                         message = "Connected. Auto-applying FCC..."
                     )
                 }
-                if (serial.isNotEmpty()) log("Aircraft serial: $serial")
+                if (serial.isNotEmpty()) log("Aircraft serial: ${DiagnosticReport.maskSerial(serial)}")
 
                 // Apply FCC
                 delay(500)
@@ -247,13 +250,9 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 publishApplyResult(result)
 
                 if (result.verdict.outcome != ApplyOutcome.FAILED) {
+                    if (_state.value.fccPath == FccPath.LEGACY) startKeepalive()
                     delay(500)
-                    update { copy(isKeepaliveRunning = true) }
-                    FccKeepaliveService.start(app)
-                    log("Auto-FCC: keepalive started")
-
-                    delay(500)
-                    update { copy(message = "FCC set. Launching DJI Fly...") }
+                    update { copy(message = "Launching DJI Fly...") }
                     log("Auto-FCC: launching DJI Fly")
                     launchDjiFly()
                 } else {
@@ -326,7 +325,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                             aircraftSerial = shownSerial
                         )
                     }
-                    if (serial.isNotEmpty()) log("Aircraft serial: $serial")
+                    if (serial.isNotEmpty()) log("Aircraft serial: ${DiagnosticReport.maskSerial(serial)}")
                 } else {
                     update {
                         copy(
@@ -356,11 +355,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // --- FCC ---
 
-    /**
-     * Switches the radio to FCC mode with the 21-frame FCC profile over the
-     * DUML proxy — the exact frames and timing v1.5.0–v1.5.5 used.
-     */
-    fun enableFcc() {
+    /** The compact alternative is opt-in and never overrides a discovered route. */
+    fun enableFcc(compact: Boolean = false) {
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
@@ -370,21 +366,16 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         runOnIO {
             try {
-                val result = applyRegion(Region.FCC)
+                val result = applyRegion(Region.FCC, compact)
                 publishApplyResult(result)
-                // FCC only sticks while DJI Fly is running if the hold frames
-                // keep being sent. Start the keepalive right after a switch the
-                // controller accepted, exactly like Auto-FCC does.
-                if (result.verdict.outcome != ApplyOutcome.FAILED && !_state.value.isKeepaliveRunning) {
-                    update { copy(isKeepaliveRunning = true) }
-                    FccKeepaliveService.start(app)
-                    log("Keepalive started — re-applying the radio hold frames every 2 s")
+                if (result.verdict.outcome != ApplyOutcome.FAILED && _state.value.fccPath == FccPath.LEGACY) {
+                    startKeepalive()
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 log("FCC apply error: ${e.message}")
-                update { copy(status = "connected", message = "FCC apply error: ${e.message}", isBusy = false, busyProgress = 0f, fccOutcome = "failed") }
+                update { copy(status = "connected", message = "FCC apply error: ${e.message}", isBusy = false, busyProgress = 0f, isFccEnabled = false, fccOutcome = "failed") }
             } finally {
                 endHardwareOp()
             }
@@ -393,6 +384,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** Restores the CE (Europe) region descriptor. */
     fun disableFcc() {
+        if (_state.value.fccPath == FccPath.ROUTED) return
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
@@ -411,30 +403,55 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Exception) {
                 log("CE restore error: ${e.message}")
-                update { copy(status = "connected", message = "CE restore error: ${e.message}", isBusy = false, fccOutcome = "failed") }
+                update { copy(status = "connected", message = "CE restore error: ${e.message}", isBusy = false, isFccEnabled = false, fccOutcome = "failed") }
             } finally {
                 endHardwareOp()
             }
         }
     }
 
-    /**
-     * One region switch plus a best-effort readback.
-     *
-     * FCC always sends the full FCC profile; CE sends the restore
-     * profile. Nothing is skipped based on a readback or firmware guess: the
-     * readback only upgrades the reported result to "verified".
-     */
-    private fun applyRegion(requested: Region): RegionApplier.Result {
-        val profileName = if (requested == Region.CE) "ce_restore.json" else "fcc.json"
-        val profile = Profiles.load(app, profileName)
-        log("Sending ${profile.frames.size} frames × ${profile.rounds} rounds ($profileName)")
-        val result = RegionApplier(transport).apply(profile, requested) { progress ->
-            update { copy(busyProgress = progress) }
+    private fun fccProfile(compact: Boolean = false): Profiles.Profile {
+        val model = _state.value.controllerModel
+        val started = android.os.SystemClock.elapsedRealtime()
+        if (_state.value.isBusy) update { copy(message = "Checking firmware routes…") }
+        val discovered = transport.discoverFccRouting(model, ::log)
+        val routing = if (!discovered.routed && compact) {
+            FccRouting.compact(model, transport.isRouterReachable())
+        } else discovered
+        val path = when {
+            routing.routed -> FccPath.ROUTED
+            routing.compact -> FccPath.COMPACT
+            else -> FccPath.LEGACY
         }
-        update { copy(lastAckSummary = result.report.summary()) }
-        log("${result.report.summary()} — ${result.verdict.detail}")
-        result.readback?.let { log("Region readback: $it") }
+        if (path != FccPath.LEGACY && FccKeepaliveService.isRunningFlagSet(app)) stopKeepalive()
+        val description = routing.describe()
+        update { copy(fccPath = path, appliedVia = description) }
+        log("$description · discovery ${android.os.SystemClock.elapsedRealtime() - started} ms")
+        return Profiles.load(app, if (routing.compact) "fcc_compact.json" else "fcc.json", routing)
+    }
+
+    private fun applyRegion(requested: Region, compact: Boolean = false): RegionApplier.Result {
+        val profile = if (requested == Region.CE) Profiles.load(app, "ce_restore.json") else fccProfile(compact)
+        val started = android.os.SystemClock.elapsedRealtime()
+        val sending = "Sending ${profile.frames.size} frames × ${profile.rounds} rounds ($requested)"
+        log("$sending · frame ${profile.interFrameDelay} ms · round ${profile.interRoundDelay} ms")
+        update { copy(message = sending) }
+        val result = RegionApplier(transport).apply(profile, requested) { progress ->
+            update { copy(busyProgress = progress, message = if (progress == 1f) "Reading radio region…" else sending) }
+        }
+        val summary = if (profile.routing.datagram) {
+            "Wireless write: ${result.report.acks.size} attempted, ${result.report.count(AckStatus.WRITE_FAILED)} failed"
+        } else result.report.summary()
+        update { copy(lastAckSummary = summary) }
+        log("$summary · ${android.os.SystemClock.elapsedRealtime() - started} ms")
+        val failures = result.report.acks.filter { it.status == AckStatus.WRITE_FAILED || it.status == AckStatus.ACK_ERROR }
+        if (failures.isNotEmpty()) {
+            log(failures.joinToString(limit = 6) {
+                "R${it.round + 1} #${it.index + 1} %02x:%02x→%02x ".format(it.cmdSet, it.cmdId, it.dst) +
+                    (it.retCode?.let { code -> "rejected %02x".format(code) } ?: "write failed")
+            })
+        }
+        log("Region readback: ${result.readback ?: "no response"}")
         return result
     }
 
@@ -454,7 +471,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         }
         update {
             copy(
-                status = if (restored || outcome == ApplyOutcome.FAILED) "connected" else "fcc_enabled",
+                status = if (!restored && outcome == ApplyOutcome.VERIFIED) "fcc_enabled" else "connected",
                 message = message,
                 isFccEnabled = !restored && outcome != ApplyOutcome.FAILED,
                 isBusy = false,
@@ -463,7 +480,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 fccOutcome = outcome.name.lowercase(),
                 fccDetail = result.verdict.detail,
                 regionReadback = result.readback.orEmpty(),
-                appliedVia = "DUML proxy"
+                appliedVia = if (restored) "CE restore · TCP" else appliedVia
             )
         }
         log(message)
@@ -478,6 +495,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * lifecycle so it keeps working when the user switches to DJI Fly.
      */
     fun startKeepalive() {
+        if (_state.value.fccPath != FccPath.LEGACY) return
         if (_state.value.isKeepaliveRunning) {
             log("Keepalive already running")
             return
@@ -564,18 +582,18 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         update { copy(is4gBusy = true, fourGMessage = "") }
         runOnIO {
             try {
-                val dongle = transport.is4gDonglePresent()
+                val router = transport.isRouterReachable()
                 val mode = WlmProbe.read()
                 val text = ApplyPolicy.describeLinkMode(mode)
                 val message = when {
                     mode == WlmProbe.LinkMode.HYBRID -> "4G link is up — the radio reports HYBRID."
-                    !dongle && mode == WlmProbe.LinkMode.UNKNOWN ->
-                        "No 4G module endpoint found on this controller, and the radio did not report a link mode."
+                    !router && mode == WlmProbe.LinkMode.UNKNOWN ->
+                        "No wireless-link endpoint found on this controller, and the radio did not report a link mode."
                     mode == WlmProbe.LinkMode.UNKNOWN -> "The radio did not report its link mode."
                     else -> "$text. Turn on Enhanced Transmission (4G) in DJI Fly."
                 }
                 update { copy(is4gBusy = false, fourGLinkMode = text, fourGMessage = message) }
-                log("4G link check: $text (4G endpoint ${if (dongle) "present" else "not found"})")
+                log("4G link check: $text (router ${if (router) "present" else "not found"})")
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -721,10 +739,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
      * Also queries controller / aircraft versions so a report from a 0800
      * aircraft can be compared with one from a 0900 aircraft.
      *
-     * This DOES send the FCC frames (one round, over the DUML proxy so every
-     * reply can be recorded), just like Enable FCC, and reads the region back
-     * before and after. It does not change isFccEnabled — it is a measurement,
-     * not an apply.
+     * This writes one round. Replace any previous verification with the new
+     * measurement, but never start a background hold from a diagnostic.
      */
     fun runFccDiagnostic() {
         if (!isControllerReachable()) return
@@ -737,16 +753,18 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         runOnIO {
             try {
+                val profile = fccProfile()
+                val routing = profile.routing
                 val builder = DumlBuilder()
                 // Read-only version inquiries (GENERAL 0x00/0x01).
                 // dst 0 = controller, 3 = aircraft flight controller, 9 = aircraft-side radio.
                 val versions = listOf(0 to "Controller", 3 to "Aircraft FC", 9 to "Aircraft radio").map { (dst, label) ->
                     val frame = builder.buildFrame(
-                        DumlFrame(sender = 130, cmdType = 32, cmdSet = 0, cmdId = 1, dst = dst, payload = ByteArray(0))
+                        DumlFrame(sender = 130, cmdType = 32, cmdSet = 0, cmdId = 1, dst = routing.destination(dst), payload = ByteArray(0))
                     )
-                    val payload = transport.sendAndReceive(frame, 500)
+                    val payload = transport.queryRadio(frame, 500, routing)
                     label to if (payload == null || payload.isEmpty()) "no response"
-                    else formatVersionResponse(payload).replace("\n\n", "\n").replace("\n", " | ")
+                    else firmwareVersionFrom(payload)?.let { "Firmware: $it" } ?: "Incomplete version reply"
                 }
                 val aircraftFirmwareFromDiagnostic = versions.firstOrNull { it.first == "Aircraft FC" }
                     ?.second
@@ -757,11 +775,11 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (aircraftFirmwareFromDiagnostic.isNotEmpty()) {
                     update { copy(aircraftFirmware = aircraftFirmwareFromDiagnostic) }
                 }
-                val regionBefore = transport.readRegion()?.let { "Region before: $it" } ?: "Region before: no response"
+                val regionBefore = transport.readRegion(routing = routing)
                 val linkMode = ApplyPolicy.describeLinkMode(WlmProbe.read())
 
-                val profile = Profiles.load(app, "fcc.json")
                 val report = transport.sendFramesDetailed(
+                    datagram = routing.datagram,
                     frames = profile.frames,
                     rounds = 1,
                     interFrameDelayMs = profile.interFrameDelay,
@@ -770,7 +788,12 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     waitForAck = true
                 )
 
-                val regionAfter = transport.readRegion()?.let { "Region after: $it" } ?: "Region after: no response"
+                val regionAfter = transport.readRegion(routing = routing)
+                val acked = report.count(AckStatus.ACK_OK)
+                val rejected = report.count(AckStatus.ACK_ERROR)
+                val verdict = ApplyPolicy.decide(Region.FCC, report.allWritesOk, acked, rejected, regionAfter)
+                update { copy(lastAckSummary = report.summary()) }
+                publishApplyResult(RegionApplier.Result(report.allWritesOk, acked, rejected, regionAfter, verdict, report))
 
                 val text = DiagnosticReport.format(
                     appVersion = APP_VERSION,
@@ -779,11 +802,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     aircraftSerial = _state.value.aircraftSerial,
                     timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()),
                     versions = versions + listOf(
-                        "Region readback" to if (regionBefore.contains("no response")) {
-                            regionAfter.substringAfter(": ")
-                        } else {
-                            regionBefore.substringAfter(": ") + " → " + regionAfter.substringAfter(": ")
-                        },
+                        "FCC path" to routing.describe(),
+                        "Region readback" to "${regionBefore ?: "no response"} → ${regionAfter ?: "no response"}",
                         "4G link mode" to linkMode
                     ),
                     report = report
@@ -820,7 +840,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (serial.isNotEmpty()) {
                     update { copy(aircraftSerial = serial) }
                     prefs.edit().putString("aircraft_serial", serial).apply()
-                    log("Aircraft serial: $serial (cached)")
+                    log("Aircraft serial: ${DiagnosticReport.maskSerial(serial)} (cached)")
                 } else {
                     log("Aircraft S/N not detected (active query + 5s passive listen). Power on and link the aircraft with the live view up, or enter the serial manually.")
                 }
@@ -1129,11 +1149,16 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         _state.update { it.block() }
     }
 
-    /** Adds a timestamped entry to the activity log (most recent first, max 50). */
+    /** In-memory only. Keep enough context for several consecutive attempts. */
     private fun log(message: String) {
-        val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val time = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
         val entry = "[$time] $message"
-        update { copy(logMessages = (listOf(entry) + logMessages).take(50)) }
+        update {
+            copy(logMessages = buildList(minOf(120, logMessages.size + 1)) {
+                add(entry)
+                addAll(if (logMessages.size < 120) logMessages else logMessages.subList(0, 119))
+            })
+        }
     }
 
     /**

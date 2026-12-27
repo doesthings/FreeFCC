@@ -208,6 +208,14 @@ class RegionParseTest {
     }
 
     @Test
+    fun compactProfile_writesBothBandsWithoutFlightControllerCommands() {
+        assertEquals(
+            listOf(0, 3, 6, 7, 20).map { v155FccFrames[it] },
+            frames(profileText("fcc_compact.json"))
+        )
+    }
+
+    @Test
     fun keepaliveProfile_isRadioOnly() {
         val json = profileText("fcc_keepalive.json")
         assertEquals(130, intField(json, "sender"))

@@ -56,7 +56,7 @@ FreeFCC runs on Android 7.1 (API 25) and newer.
 
 On controllers that already have a working package installer, you can install the APK directly. On an RC 2 without one, sideload the helper apps from the SD card as described in [Install Guide](#install-guide) — you need both the APK and (where required) the helpers.
 
-> **Firmware warning:** Users report that on aircraft firmware **01.00.0900** (Mini 5 Pro, Avata 360) and **01.00.1000** (Mavic 4 Pro) the FCC switch may not take effect even though every frame is sent and acknowledged. That is a change on the aircraft side, not something an app update alone can undo. If FCC does not show up in DJI Fly's transmission graph on those firmwares, run **Info → FCC Diagnostic** and paste the report into an issue.
+> **Firmware testing:** Version 1.7.0 adds experimental route discovery for newer firmware, including **01.00.0900** (Mini 5 Pro, Avata 360) and **01.00.1000** (Mavic 4 Pro). Physical radio behavior is not confirmed. Test only where permitted, on the ground with motors off. Check the transmission graph independently. Please include your aircraft model, firmware and **Info → FCC Diagnostic** report in [#94](https://github.com/doesthings/FreeFCC/issues/94). The diagnostic sends one round of commands.
 
 
 ## Compatibility
@@ -154,11 +154,12 @@ Swipe from the right edge to open ATV Launcher. Open the Files app, find your fo
 
 1. Power on the drone and link it to the controller
 2. Open FreeFCC and tap **Connect**
-3. Tap **Enable FCC Mode**. The app sends the FCC frame set and reads the region back. Turn on **Keepalive** if DJI Fly resets the region when it reconnects.
+3. With motors off, tap **Enable FCC Mode**. The app checks for routes, applies the profile and reads the region back. Legacy TCP keeps the 2-second hold. If that path is unverified, **Try compact profile** sends just five commands per round. Compact and routed sessions stop the legacy hold.
 4. For 4G: turn it on in DJI Fly. **Check 4G link** in FreeFCC shows whether the radio reports the 4G (HYBRID) link.
-5. To stop: tap **Stop FCC Mode** to write the CE region. If DJI Fly still shows FCC afterwards, restart the aircraft and the controller.
+5. To stop on a legacy link, tap **Stop FCC Mode**. On routed links there is no confirmed CE reset command. Power down the aircraft and controller, then verify the region on restart before flying.
 6. For LED: tap **LED ON** or **LED OFF** (requires DJI Fly running with aircraft connected)
 7. The **Info** tab lets you query the controller's hardware and firmware version and run the **FCC Diagnostic**, which produces a copyable per-frame report (ACK / rejected / no reply, with result codes) for bug reports
+8. **Log → Copy log** copies the last 120 activity events in chronological order, including route discovery, timing and failed writes. Review the text before sharing.
 
 ## How Do I Know If It Worked?
 
@@ -210,16 +211,16 @@ Each command is a small binary packet with a magic byte (`0x55`), a header with 
 
 ### Region switch and verification
 
-`fcc.json` is sent in two rounds. It is the exact 21-frame sequence that v1.5.0–v1.5.5 shipped and users confirmed on real RC 2 hardware.
+`fcc.json` is sent in two rounds. Without a relevant route table, the app keeps the original 21-frame TCP sequence and timing. With a validated table it uses the advertised indices for unindexed destinations only, and uses the local wireless-link router when it answered discovery, except on RM510 and RM700 which use TCP. A failed write is not repeated on another transport.
 
-The switch is carried by the RADIO region command, `06:72` (command set 6, command ID 114): one frame sets the region descriptor to FCC (`…0100`) and one frame commits it (`…01FF`), both inside AUTOTEST service mode. The both-band country-code write (`07:30`, `AU`) and the SDR force-FCC register write (`09:27`, `0xffff0048 = 2`) are sent as well, in the same order and with the same timing as v1.5.5.
+The full profile includes the RADIO region command (`06:72`), the both-band country-code write (`07:30`, `AU`) and the SDR register write (`09:27`). The compact profile keeps the both-band write but omits the SDR and flight-controller writes.
 
 After writing, the app reads the region back (`07:19`). The DUML proxy interleaves telemetry with replies, so the app scans everything it receives for the frame that really answers the query (CRC, sequence, routing and command all have to match):
 
 - **Verified**: the radio reports an FCC-style region (AU, NZ, US or CA). A readback from another regulatory region (KR, JP, CN, RU, …) is reported as **sent, not confirmed** instead of being treated as FCC.
 - **Sent**: every frame was written, but the radio did not answer the query (common). This is the normal success result.
-- **Mismatch**: the radio still reports a CE region. Re-apply, and keep the keepalive on.
-- **Failed**: the controller could not be reached at all.
+- **Mismatch**: the region read back does not match the requested region.
+- **Failed**: at least one write failed.
 
 The keepalive re-sends the four radio hold frames (`fcc_keepalive.json`) every 2 seconds, unconditionally, exactly like v1.5.x: AUTOTEST enter service mode, RADIO set FCC, RADIO commit, AUTOTEST exit. It never sends stick values or flight-controller parameters. DJI Fly can reset the region without notifying the app, so the hold runs on a fixed 2 s cadence rather than being gated on a readback. A successful manual switch starts the keepalive automatically; the switch on the FCC page stops it.
 

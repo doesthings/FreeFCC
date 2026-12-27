@@ -25,7 +25,7 @@ enum class ApplyOutcome {
     /** Frames were written, but the readback still shows the other region. */
     MISMATCH,
 
-    /** Not a single frame could be written to the controller. */
+    /** At least one required frame could not be written. */
     FAILED
 }
 
@@ -88,7 +88,7 @@ object ApplyPolicy {
         readback: String?
     ): ApplyVerdict {
         if (!writesOk) {
-            return ApplyVerdict(ApplyOutcome.FAILED, "no frame could be written — check the drone link")
+            return ApplyVerdict(ApplyOutcome.FAILED, "incomplete write — check the drone link")
         }
         if (!readback.isNullOrEmpty()) {
             val code = readback.trim().uppercase()
