@@ -12,6 +12,8 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -26,13 +28,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.*
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -40,27 +38,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
-import kotlin.math.sin
-import kotlin.math.PI
 
 // ═══════════════════════════════════════════════════════════════════════
 // Colors
 // ═══════════════════════════════════════════════════════════════════════
 
-private val BgDark = Color(0xFF070A14)
-private val BgMid = Color(0xFF0D1220)
-private val BgLight = Color(0xFF121830)
-private val CardBg = Color(0xFF10162A)
-private val CardBorder = Color(0xFF1C2848)
-private val Cyan = Color(0xFF4FC3F7)
-private val Green = Color(0xFF34D399)
-private val Amber = Color(0xFFF59E0B)
-private val Red = Color(0xFFEF4444)
-private val TextWhite = Color(0xFFF0F4FF)
-private val TextGray = Color(0xFF7A85A3)
-private val TextDim = Color(0xFF8A94AD)
+private val BgDark = Color(0xFF090F16)
+private val BgLight = Color(0xFF1D2B39)
+private val CardBg = Color(0xFF121D28)
+private val CardBorder = Color(0xFF293A4A)
+private val Cyan = Color(0xFF67DAFA)
+private val Green = Color(0xFF60E2B2)
+private val Amber = Color(0xFFFFC265)
+private val Red = Color(0xFFFF8989)
+private val TextWhite = Color(0xFFF4F8FC)
+private val TextGray = Color(0xFFB7C7D7)
+private val TextDim = Color(0xFF95AABF)
 
-private val BottomNavHeight = 72.dp
+private val BottomNavHeight = 64.dp
 
 // ═══════════════════════════════════════════════════════════════════════
 // Activity
@@ -107,49 +102,10 @@ private fun AppRoot(viewModel: FccViewModel) {
     val pagerState = rememberPagerState(initialPage = 0) { 5 }
     val scope = rememberCoroutineScope()
 
-    val entrance = remember { Animatable(0f) }
-    var entranceDone by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        entrance.animateTo(1f, tween(700, easing = EaseOutCubic))
-        entranceDone = true
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(BgDark, BgMid, BgDark),
-                    startY = 0f,
-                    endY = Float.POSITIVE_INFINITY
-                )
-            )
-            .then(
-                // Alpha is applied in the layer (draw phase) and dropped entirely once
-                // the fade-in is over, so the screen is not kept in an offscreen layer.
-                if (entranceDone) Modifier
-                else Modifier.graphicsLayer { alpha = entrance.value }
-            )
-    ) {
-        // Ambient glow — decorative only
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(300.dp)
-                .align(Alignment.TopCenter)
-                .background(
-                    Brush.radialGradient(
-                        listOf(Cyan.copy(0.05f), Color.Transparent),
-                        center = Offset(0f, 0f),
-                        radius = 600f
-                    )
-                )
-        )
-
-        // Page content — fills space above the bottom nav
+    Box(Modifier.fillMaxSize().background(BgDark).safeDrawingPadding()) {
         HorizontalPager(
             state = pagerState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().padding(bottom = BottomNavHeight),
             userScrollEnabled = true
         ) { page ->
             when (page) {
@@ -183,13 +139,11 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp)
-            .padding(bottom = BottomNavHeight + 32.dp),
+            .padding(bottom = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(56.dp))
-        AppHeader(state.controllerModel)
-        Spacer(Modifier.height(28.dp))
-        ConnectionPill(state)
+        Spacer(Modifier.height(16.dp))
+        AppHeader(state)
 
         // Update-available banner — shows on the FCC page so the user
         // doesn't have to manually check the Update tab.
@@ -222,90 +176,25 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
             }
         }
 
-        Spacer(Modifier.height(28.dp))
-
+        Spacer(Modifier.height(16.dp))
         GlowCard {
-            ModeBadge(state)
-            Spacer(Modifier.height(20.dp))
-
-            when {
-                state.isBusy -> {
-                    ProgressDisplay(state.busyProgress, state.message)
-                }
-                !state.isConnected -> {
-                    BodyText("Connect your drone to the controller, then power it on.")
-                    Spacer(Modifier.height(20.dp))
-                    GlowButton("Connect", Cyan, enabled = !state.isHardwareBusy) { viewModel.connect() }
-                }
-                state.isFccEnabled -> {
-                    when (state.fccOutcome) {
-                        "verified" -> BodyText(
-                            "FCC mode active — the radio reports region ${state.regionReadback}.",
-                            Green
-                        )
-                        "mismatch" -> BodyText(
-                            "FCC frames were sent, but the radio still reports region ${state.regionReadback}. " +
-                                "Tap Re-Apply FCC, and keep the keepalive on. If it stays in CE, your aircraft " +
-                                "firmware may block the switch — run the FCC diagnostic on the Info tab.",
-                            Amber
-                        )
-                        else -> BodyText(
-                            "FCC frames sent. To confirm, open the transmission graph in DJI Fly: in FCC mode the " +
-                                "signal line reaches past the 1 km mark. Make sure the drone was on and linked.",
-                            Green
-                        )
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                if (maxWidth >= 580.dp) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        Column(Modifier.weight(1f)) { RadioStatus(state) }
+                        Column(Modifier.weight(1f)) { RadioActions(state, viewModel) }
                     }
-                    if (state.fccDetail.isNotEmpty()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            state.fccDetail,
-                            color = TextGray,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        RadioStatus(state)
+                        RadioActions(state, viewModel)
                     }
-                    if (state.lastAckSummary.isNotEmpty() && state.fccOutcome != "verified") {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            state.lastAckSummary,
-                            color = TextGray,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    Spacer(Modifier.height(20.dp))
-                    GlowButton("Stop FCC Mode", Red, enabled = !state.isHardwareBusy) { viewModel.disableFcc() }
-                    Spacer(Modifier.height(12.dp))
-                    GlowButton("Re-Apply FCC", Cyan, filled = false, enabled = !state.isHardwareBusy) { viewModel.enableFcc() }
-                    Spacer(Modifier.height(12.dp))
-                    GlowButton("Launch DJI Fly", Green, filled = false, enabled = !state.isHardwareBusy) {
-                        viewModel.launchDjiFly()
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    KeepaliveRow(state, viewModel)
-                }
-                else -> {
-                    if (state.message.isNotEmpty()) {
-                        BodyText(state.message)
-                        Spacer(Modifier.height(20.dp))
-                    } else {
-                        BodyText("Tap the button below to enable FCC mode.")
-                        Spacer(Modifier.height(20.dp))
-                    }
-                    GlowButton("Enable FCC Mode", Cyan, enabled = !state.isHardwareBusy) { viewModel.enableFcc() }
-                    Spacer(Modifier.height(16.dp))
-                    KeepaliveRow(state, viewModel)
                 }
             }
-
-            if (state.aircraftSerial.isNotEmpty()) {
-                Spacer(Modifier.height(16.dp))
-                SerialRow(state.aircraftSerial, enabled = !state.isHardwareBusy) { viewModel.probeSerial() }
-            }
+        }
+        if (state.aircraftSerial.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            SerialRow(state.aircraftSerial, enabled = !state.isHardwareBusy) { viewModel.probeSerial() }
         }
 
         Spacer(Modifier.height(16.dp))
@@ -321,11 +210,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        SignalWaveIcon(
-                            active = false,
-                            color = Amber,
-                            modifier = Modifier.size(28.dp)
-                        )
+                        Icon(Icons.Filled.SignalCellularAlt, null, tint = Cyan, modifier = Modifier.size(26.dp))
                         Spacer(Modifier.width(12.dp))
                         Text(
                             "4G Link",
@@ -338,9 +223,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                     Spacer(Modifier.height(12.dp))
                     BodyText(
                         if (state.fourGMessage.isNotEmpty()) state.fourGMessage
-                        else "Shows whether the 4G (Cellular Dongle 2) link is active. Turn 4G on in DJI Fly. " +
-                            "FreeFCC no longer sends its own 4G frames: they were never confirmed to work and " +
-                            "could reach unrelated link commands on the aircraft.",
+                        else "Check the current cellular link. Turn on Enhanced Transmission in DJI Fly first.",
                         TextGray
                     )
                     if (state.fourGLinkMode.isNotEmpty()) {
@@ -485,7 +368,7 @@ private fun FccPage(state: AppState, viewModel: FccViewModel) {
                     Text("Auto-FCC", color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Auto-connect, apply FCC, start keepalive, and launch DJI Fly.",
+                        "Auto-connect, apply FCC, and launch DJI Fly. Keepalive runs on legacy links only.",
                         color = TextGray,
                         fontSize = 12.sp,
                         lineHeight = 17.sp
@@ -515,10 +398,10 @@ private fun InfoPage(state: AppState, viewModel: FccViewModel) {
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp)
-            .padding(bottom = BottomNavHeight + 32.dp),
+            .padding(bottom = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(56.dp))
+        Spacer(Modifier.height(16.dp))
         PageTitle("Device Info", Icons.Outlined.Info)
         Spacer(Modifier.height(28.dp))
 
@@ -670,64 +553,37 @@ private fun DiagnosticCard(state: AppState, viewModel: FccViewModel) {
 
 @Composable
 private fun LogPage(state: AppState) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp)
-            .padding(bottom = BottomNavHeight + 32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Spacer(Modifier.height(56.dp))
-        PageTitle("Activity Log", Icons.Outlined.History)
-        Spacer(Modifier.height(28.dp))
-
-        GlowCard {
-            if (state.logMessages.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    BodyText("No activity yet.", TextDim)
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Activity log", color = TextWhite, fontWeight = FontWeight.Bold, fontSize = 22.sp)
+            TextButton(enabled = state.logMessages.isNotEmpty(), onClick = {
+                val log = buildString {
+                    appendLine("FreeFCC ${FccViewModel.APP_VERSION} · ${state.controllerModel} · Android ${Build.VERSION.RELEASE}")
+                    state.logMessages.asReversed().forEach { appendLine(it) }
                 }
-            } else {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 600.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    state.logMessages.forEachIndexed { index, entry ->
-                        val color = when {
-                            entry.contains("enabled", true) ||
-                            entry.contains("connected", true) ||
-                            entry.contains("restored", true) ||
-                            entry.contains("received", true) -> Green
-
-                            entry.contains("fail", true) ||
-                            entry.contains("error", true) -> Red
-
-                            entry.contains("Enabling", true) ||
-                            entry.contains("Disabling", true) ||
-                            entry.contains("Probing", true) ||
-                            entry.contains("Querying", true) ||
-                            entry.contains("Loaded", true) -> Amber
-
-                            else -> Cyan.copy(0.6f)
-                        }
-                        if (index > 0) {
-                            Spacer(Modifier.height(2.dp))
-                            DividerLine(alpha = 0.3f)
-                            Spacer(Modifier.height(2.dp))
-                        }
-                        Text(
-                            entry,
-                            color = color,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(vertical = 6.dp)
-                        )
-                    }
+                clipboard.setText(androidx.compose.ui.text.AnnotatedString(log))
+                android.widget.Toast.makeText(context, "Activity log copied", android.widget.Toast.LENGTH_SHORT).show()
+            }) {
+                Icon(Icons.Outlined.ContentCopy, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Copy log")
+            }
+        }
+        Text("Newest first  ·  ${state.logMessages.size} events  ·  Serial numbers masked", color = TextDim, fontSize = 12.sp)
+        Spacer(Modifier.height(12.dp))
+        if (state.logMessages.isEmpty()) BodyText("Connect to start a session.")
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
+            items(state.logMessages) { entry ->
+                DividerLine()
+                Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text(entry.substringBefore(']').removePrefix("["), color = Cyan, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                    Text(entry.substringAfter("] "), color = TextWhite, fontSize = 14.sp, lineHeight = 20.sp)
                 }
             }
         }
@@ -745,10 +601,10 @@ private fun UpdatePage(state: AppState, viewModel: FccViewModel) {
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp)
-            .padding(bottom = BottomNavHeight + 32.dp),
+            .padding(bottom = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(56.dp))
+        Spacer(Modifier.height(16.dp))
         PageTitle("Updates", Icons.Outlined.SystemUpdate)
 
         if (state.isCheckingUpdate) {
@@ -921,10 +777,10 @@ private fun SupportPage() {
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp)
-            .padding(bottom = BottomNavHeight + 32.dp),
+            .padding(bottom = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(56.dp))
+        Spacer(Modifier.height(16.dp))
         PageTitle("Support FreeFCC", Icons.Outlined.FavoriteBorder)
         Spacer(Modifier.height(36.dp))
 
@@ -1068,48 +924,15 @@ private fun SupportPage() {
 // ═══════════════════════════════════════════════════════════════════════
 
 @Composable
-private fun AppHeader(model: String) {
-    val glow = rememberInfiniteTransition(label = "hdr")
-    val glowAlpha = glow.animateFloat(
-        0.5f, 0.9f,
-        infiniteRepeatable(tween(2800, easing = EaseInOutSine), RepeatMode.Reverse),
-        label = "hdrGlow"
-    )
-
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier.size(200.dp, 60.dp)
-        ) {
-            Box(
-                Modifier
-                    .size(200.dp, 60.dp)
-                    .drawBehind {
-                        drawRect(
-                            Brush.radialGradient(
-                                listOf(Cyan.copy(glowAlpha.value * 0.12f), Color.Transparent),
-                                center = center,
-                                radius = 140f
-                            )
-                        )
-                    }
-            )
-            Text(
-                "FreeFCC",
-                color = Cyan,
-                modifier = Modifier.graphicsLayer { alpha = glowAlpha.value },
-                fontSize = 32.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = 1.sp
-            )
+private fun AppHeader(state: AppState) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Filled.Wifi, null, tint = Cyan, modifier = Modifier.size(28.dp))
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text("FreeFCC", color = TextWhite, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text("v${FccViewModel.APP_VERSION}  ·  ${state.controllerModel}", color = TextDim, fontSize = 12.sp)
         }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            if (model.isNotEmpty()) "v${FccViewModel.APP_VERSION} · $model" else "v${FccViewModel.APP_VERSION}",
-            color = TextDim,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium
-        )
+        ConnectionPill(state)
     }
 }
 
@@ -1131,41 +954,10 @@ private fun ConnectionPill(state: AppState) {
         else -> "Disconnected" to TextGray
     }
 
-    // Bounce-in on state change (no scale overflow — use alpha + small bump)
-    val bounce = remember { Animatable(1f) }
-    LaunchedEffect(state.isConnected) {
-        if (state.isConnected) {
-            bounce.snapTo(0.8f)
-            bounce.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy))
-        }
-    }
-
-    // Pulsing glow when connected
-    val glowAlpha: State<Float>? = if (state.isConnected) {
-        val t = rememberInfiniteTransition(label = "pill")
-        t.animateFloat(0.1f, 0.25f, infiniteRepeatable(tween(1800), RepeatMode.Reverse), label = "pillGlow")
-    } else null
-
-    Surface(
-        color = color.copy(0.1f),
-        shape = CircleShape,
-        border = BorderStroke(1.dp, color.copy(0.3f)),
-        modifier = Modifier
-            .padding(4.dp)
-            .graphicsLayer {
-                scaleX = bounce.value
-                scaleY = bounce.value
-            }
-            .drawBehind {
-                val g = glowAlpha?.value ?: 0f
-                if (g > 0f) {
-                    drawCircle(color.copy(g), radius = size.maxDimension * 0.75f)
-                }
-            }
-    ) {
+    Surface(color = color.copy(0.1f), shape = CircleShape) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -1182,6 +974,10 @@ private fun ConnectionPill(state: AppState) {
 /** Keepalive toggle. Shown whenever connected so it can always be stopped. */
 @Composable
 private fun KeepaliveRow(state: AppState, viewModel: FccViewModel) {
+    if (state.fccPath != FccPath.LEGACY && !state.isKeepaliveRunning) {
+        BodyText("No legacy keepalive on this path. Re-apply after power cycling.", TextGray)
+        return
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth()
@@ -1200,6 +996,7 @@ private fun KeepaliveRow(state: AppState, viewModel: FccViewModel) {
         Spacer(Modifier.width(12.dp))
         Switch(
             checked = state.isKeepaliveRunning,
+            enabled = !state.isHardwareBusy,
             onCheckedChange = { enabled ->
                 if (enabled) viewModel.startKeepalive() else viewModel.stopKeepalive()
             },
@@ -1213,85 +1010,80 @@ private fun KeepaliveRow(state: AppState, viewModel: FccViewModel) {
     }
 }
 
-/** Subtitle for the mode badge: only a read-back-verified switch claims more. */
-private fun modeSubtitle(state: AppState): String = when (state.fccOutcome) {
-    "verified" -> "Verified on the aircraft" +
-        if (state.regionReadback.isNotEmpty()) " — region ${state.regionReadback}" else ""
-    "sent" -> if (state.isFccEnabled) "FCC frames sent to the aircraft" else "CE frames sent to the aircraft"
-    "mismatch" -> "Region still reads ${state.regionReadback.ifEmpty { "unchanged" }}"
-    "failed" -> "Last switch failed"
-    else -> if (state.isFccEnabled) "FCC frames sent to the aircraft" else "Default region"
-}
-
-private fun modeColor(state: AppState): Color = when (state.fccOutcome) {
-    "verified" -> Green.copy(0.7f)
-    "sent" -> if (state.isFccEnabled) Green.copy(0.7f) else TextGray
-    "mismatch" -> Amber
-    "failed" -> Red
-    else -> if (state.isFccEnabled) Green.copy(0.7f) else TextGray
+@Composable
+private fun RadioStatus(state: AppState) {
+    val busy = state.isBusy || state.isRunningDiagnostic
+    val verified = !busy && state.isConnected && state.fccOutcome == "verified"
+    val color = when {
+        busy -> Cyan
+        !state.isConnected -> TextDim
+        verified -> Green
+        state.fccOutcome == "failed" -> Red
+        state.fccOutcome.isNotEmpty() -> Amber
+        else -> Cyan
+    }
+    val title = when {
+        state.status == "connecting" -> "Connecting…"
+        state.isRunningDiagnostic -> "Diagnosing…"
+        busy -> "Working…"
+        !state.isConnected -> "Not connected"
+        verified -> if (state.isFccEnabled) "FCC" else "CE"
+        state.fccOutcome == "failed" -> "Switch failed"
+        state.fccOutcome.isNotEmpty() -> "Unverified"
+        else -> "Ready"
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("RADIO REGION", color = TextDim, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(if (verified) Icons.Filled.CheckCircle else Icons.Outlined.Radio, null, tint = color, modifier = Modifier.size(28.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(title, color = color, fontSize = 27.sp, fontWeight = FontWeight.Bold)
+        }
+        when {
+            busy -> BodyText(if (state.isRunningDiagnostic) "Waiting for individual replies." else state.message)
+            !state.isConnected -> BodyText(state.message.ifEmpty { "Power on the aircraft and link it to this controller." })
+            verified -> BodyText("Radio reports ${state.regionReadback}. Check the transmission graph before flight.")
+            state.fccOutcome == "failed" -> BodyText(state.message)
+            state.fccOutcome.isNotEmpty() -> BodyText(state.fccDetail)
+            else -> BodyText("FreeFCC will check for firmware routes before sending.")
+        }
+        if (!busy && state.isConnected && state.appliedVia.isNotEmpty()) {
+            DividerLine()
+            Text(state.appliedVia, color = TextGray, fontSize = 13.sp, lineHeight = 18.sp)
+            if (state.lastAckSummary.isNotEmpty()) {
+                Text(state.lastAckSummary, fontSize = 12.sp, color = TextDim, lineHeight = 17.sp)
+            }
+        }
+    }
 }
 
 @Composable
-private fun ModeBadge(state: AppState) {
-    val active = state.isFccEnabled
-    val bgBrush = if (active) {
-        Brush.horizontalGradient(listOf(Color(0xFF0A2540), Color(0xFF0E3050), Color(0xFF0A2540)))
-    } else {
-        Brush.horizontalGradient(listOf(BgLight.copy(0.4f), BgLight.copy(0.2f)))
-    }
-
-    val checkScale = remember { Animatable(0f) }
-    LaunchedEffect(active) {
-        if (active) {
-            checkScale.snapTo(0f)
-            checkScale.animateTo(1.2f, spring(dampingRatio = Spring.DampingRatioMediumBouncy))
-            checkScale.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy))
-        } else {
-            checkScale.snapTo(0f)
-        }
-    }
-
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(bgBrush)
-            .padding(horizontal = 24.dp, vertical = 18.dp)
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                "MODE",
-                color = TextDim,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = 2.sp
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                if (active) "FCC" else "CE",
-                color = if (active) Green else TextWhite,
-                fontSize = 30.sp,
-                fontWeight = FontWeight.Black
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                modeSubtitle(state),
-                color = modeColor(state),
-                fontSize = 12.sp
-            )
-        }
-        if (active) {
-            Icon(
-                Icons.Filled.CheckCircle, null, tint = Green,
-                modifier = Modifier.size(44.dp).scale(checkScale.value)
-            )
-        } else {
-            Icon(
-                Icons.Outlined.Radio, null, tint = TextDim,
-                modifier = Modifier.size(36.dp)
-            )
+private fun RadioActions(state: AppState, viewModel: FccViewModel) {
+    val enabled = !state.isHardwareBusy
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        when {
+            state.isBusy -> ProgressDisplay(state.busyProgress, "")
+            !state.isConnected -> GlowButton("Connect", Cyan, enabled = enabled) { viewModel.connect() }
+            state.isFccEnabled -> {
+                GlowButton("Re-Apply FCC", Cyan, enabled = enabled) { viewModel.enableFcc() }
+                if (state.fccPath == FccPath.LEGACY && state.fccOutcome != "verified") {
+                    GlowButton("Try compact profile (5 frames)", Cyan, filled = false, enabled = enabled) {
+                        viewModel.enableFcc(compact = true)
+                    }
+                }
+                if (state.fccPath == FccPath.ROUTED) {
+                    BodyText("New firmware: no CE reset. Power down after testing and check the region on restart.", Amber)
+                } else {
+                    GlowButton("Stop FCC Mode", Red, filled = false, enabled = enabled) { viewModel.disableFcc() }
+                }
+                GlowButton("Launch DJI Fly", Green, filled = false, enabled = enabled) { viewModel.launchDjiFly() }
+                KeepaliveRow(state, viewModel)
+            }
+            else -> {
+                GlowButton("Enable FCC Mode", Cyan, enabled = enabled) { viewModel.enableFcc() }
+                BodyText("Use only where permitted, on the ground with motors off.", Amber)
+                KeepaliveRow(state, viewModel)
+            }
         }
     }
 }
@@ -1299,7 +1091,11 @@ private fun ModeBadge(state: AppState) {
 @Composable
 private fun ProgressDisplay(progress: Float, label: String) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, color = Cyan, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        if (label.isNotEmpty()) Text(label, color = Cyan, fontSize = 14.sp)
+        if (progress == 0f) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Cyan, trackColor = CardBorder)
+            return@Column
+        }
         Spacer(Modifier.height(16.dp))
         Box(
             modifier = Modifier
@@ -1389,17 +1185,6 @@ private fun DividerLine(alpha: Float = 0.5f) {
 }
 
 @Composable
-private fun StatusDot(color: Color) {
-    val pulse = rememberInfiniteTransition(label = "dot")
-    val alpha = pulse.animateFloat(0.5f, 1f, infiniteRepeatable(tween(1200), RepeatMode.Reverse), label = "dotPulse")
-    Box(
-        modifier = Modifier
-            .size(10.dp)
-            .drawBehind { drawCircle(color.copy(alpha.value)) }
-    )
-}
-
-@Composable
 private fun GlowCard(content: @Composable () -> Unit) {
     Surface(
         color = CardBg,
@@ -1442,41 +1227,9 @@ private fun GlowButton(
         },
         modifier = Modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .heightIn(min = 48.dp)
     ) {
         Text(text, fontWeight = FontWeight.Bold, fontSize = 15.sp, letterSpacing = 0.5.sp)
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// Signal wave icon
-// ═══════════════════════════════════════════════════════════════════════
-
-@Composable
-private fun SignalWaveIcon(active: Boolean, color: Color, modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "wave")
-    val phaseState = transition.animateFloat(
-        0f, (2 * PI).toFloat(),
-        infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart),
-        label = "wavePhase"
-    )
-
-    val path = remember { androidx.compose.ui.graphics.Path() }
-
-    Canvas(modifier = modifier) {
-        val phase = phaseState.value
-        val w = size.width
-        val h = size.height
-        val centerY = h / 2
-        val amplitude = if (active) h * 0.25f else h * 0.08f
-        val lineColor = if (active) color else color.copy(0.35f)
-
-        path.rewind()
-        for (x in 0..w.toInt() step 2) {
-            val y = centerY + amplitude * sin((x / w).toDouble() * 2.0 * PI + phase.toDouble()).toFloat()
-            if (x == 0) path.moveTo(x.toFloat(), y) else path.lineTo(x.toFloat(), y)
-        }
-        drawPath(path, lineColor, style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round))
     }
 }
 
@@ -1518,8 +1271,10 @@ private fun BottomNavBar(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) color.copy(0.10f) else Color.Transparent)
                         .clickable { onPageSelected(index) }
-                        .padding(vertical = 8.dp)
+                        .padding(vertical = 5.dp)
                 ) {
                     Icon(
                         icon, label,
@@ -1530,17 +1285,9 @@ private fun BottomNavBar(
                     Text(
                         label,
                         color = if (selected) color else TextDim,
-                        fontSize = 10.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         maxLines = 1
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Box(
-                        modifier = Modifier
-                            .width(24.dp)
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(if (selected) color else Color.Transparent)
                     )
                 }
             }
