@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -974,8 +975,7 @@ private fun ConnectionPill(state: AppState) {
 /** Keepalive toggle. Shown whenever connected so it can always be stopped. */
 @Composable
 private fun KeepaliveRow(state: AppState, viewModel: FccViewModel) {
-    if (state.fccPath != FccPath.LEGACY && !state.isKeepaliveRunning) {
-        BodyText("No legacy keepalive on this path. Re-apply after power cycling.", TextGray)
+    if (!state.isKeepaliveRunning && (state.fccPath != FccPath.LEGACY || state.fccMode != FccMode.AUTO)) {
         return
     }
     Row(
@@ -1047,9 +1047,16 @@ private fun RadioStatus(state: AppState) {
             state.fccOutcome.isNotEmpty() -> BodyText(state.fccDetail)
             else -> BodyText("FreeFCC will check for firmware routes before sending.")
         }
+        if (state.isConnected && !busy) {
+            BodyText(when (state.fccMode) {
+                FccMode.AUTO -> "Auto uses detected routes or the original TCP sequence."
+                FccMode.NEW_FW -> "New FW uses 21 frames per round, even without a route reply. No CE reset or hold."
+                FccMode.COMPACT -> "Compact uses 5 frames per round without a background hold."
+            })
+        }
         if (!busy && state.isConnected && state.appliedVia.isNotEmpty()) {
             DividerLine()
-            Text(state.appliedVia, color = TextGray, fontSize = 13.sp, lineHeight = 18.sp)
+            Text("Last: ${state.appliedVia}", color = TextGray, fontSize = 13.sp, lineHeight = 18.sp)
             if (state.lastAckSummary.isNotEmpty()) {
                 Text(state.lastAckSummary, fontSize = 12.sp, color = TextDim, lineHeight = 17.sp)
             }
@@ -1061,16 +1068,29 @@ private fun RadioStatus(state: AppState) {
 private fun RadioActions(state: AppState, viewModel: FccViewModel) {
     val enabled = !state.isHardwareBusy
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (state.isConnected && !state.isBusy) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(BgDark).padding(3.dp)) {
+                for (mode in FccMode.entries) {
+                    val selected = state.fccMode == mode
+                    Box(
+                        Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) BgLight else Color.Transparent)
+                            .selectable(selected, enabled = enabled, role = androidx.compose.ui.semantics.Role.RadioButton) {
+                                viewModel.selectFccMode(mode)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(mode.label, color = if (selected) Cyan else TextGray, fontSize = 14.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+                    }
+                }
+            }
+        }
         when {
             state.isBusy -> ProgressDisplay(state.busyProgress, "")
             !state.isConnected -> GlowButton("Connect", Cyan, enabled = enabled) { viewModel.connect() }
             state.isFccEnabled -> {
                 GlowButton("Re-Apply FCC", Cyan, enabled = enabled) { viewModel.enableFcc() }
-                if (state.fccPath == FccPath.LEGACY && state.fccOutcome != "verified") {
-                    GlowButton("Try compact profile (5 frames)", Cyan, filled = false, enabled = enabled) {
-                        viewModel.enableFcc(compact = true)
-                    }
-                }
                 if (state.fccPath == FccPath.ROUTED) {
                     BodyText("New firmware: no CE reset. Power down after testing and check the region on restart.", Amber)
                 } else {

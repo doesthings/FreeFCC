@@ -154,7 +154,7 @@ Swipe from the right edge to open ATV Launcher. Open the Files app, find your fo
 
 1. Power on the drone and link it to the controller
 2. Open FreeFCC and tap **Connect**
-3. With motors off, tap **Enable FCC Mode**. The app checks for routes, applies the profile and reads the region back. Legacy TCP keeps the 2-second hold. If that path is unverified, **Try compact profile** sends just five commands per round. Compact and routed sessions stop the legacy hold.
+3. With motors off, start with **Auto** and tap **Enable FCC Mode**. If the result is unverified, **New FW** uses the full 21-frame sequence at link-specific timing even without a route reply. **Compact** uses five frames per round. Selecting a mode does not send anything until you apply or run the diagnostic. Only legacy TCP uses the 2-second hold.
 4. For 4G: turn it on in DJI Fly. **Check 4G link** in FreeFCC shows whether the radio reports the 4G (HYBRID) link.
 5. To stop on a legacy link, tap **Stop FCC Mode**. On routed links there is no confirmed CE reset command. Power down the aircraft and controller, then verify the region on restart before flying.
 6. For LED: tap **LED ON** or **LED OFF** (requires DJI Fly running with aircraft connected)
@@ -211,7 +211,9 @@ Each command is a small binary packet with a magic byte (`0x55`), a header with 
 
 ### Region switch and verification
 
-`fcc.json` is sent in two rounds. Without a relevant route table, the app keeps the original 21-frame TCP sequence and timing. With a validated table it uses the advertised indices for unindexed destinations only, and uses the local wireless-link router when it answered discovery, except on RM510 and RM700 which use TCP. A failed write is not repeated on another transport.
+`fcc.json` is sent in two rounds. Auto prefers a direct route reply. If neither link replies, it checks for broadcast tables and indexed senders seen in two distinct valid packets during discovery. It ignores conflicting indices, keeps explicitly addressed destinations intact, and discards observations after each attempt. With no usable routes, Auto keeps the original TCP sequence and timing.
+
+**New FW** and **Compact** prefer the local wireless link when available, except on RM510 and RM700 which use TCP. A failed write is not repeated on another transport. The **Info** diagnostic uses the selected mode. The activity log identifies a direct reply, broadcast, observed sender, or default addresses; it does not prove radio output.
 
 The full profile includes the RADIO region command (`06:72`), the both-band country-code write (`07:30`, `AU`) and the SDR register write (`09:27`). The compact profile keeps the both-band write but omits the SDR and flight-controller writes.
 

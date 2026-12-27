@@ -65,6 +65,7 @@ data class AppState(
     val regionReadback: String = "",
     val appliedVia: String = "",
     val fccPath: FccPath = FccPath.LEGACY,
+    val fccMode: FccMode = FccMode.AUTO,
     // 4G: last link-mode reading from the radio
     val fourGLinkMode: String = "",
     val aircraftFirmware: String = ""
@@ -355,8 +356,12 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // --- FCC ---
 
-    /** The compact alternative is opt-in and never overrides a discovered route. */
-    fun enableFcc(compact: Boolean = false) {
+    /** Selection is local to this session. Changing it never sends a command. */
+    fun selectFccMode(mode: FccMode) {
+        update { if (isHardwareBusy || isBusy || isRunningDiagnostic) this else copy(fccMode = mode) }
+    }
+
+    fun enableFcc() {
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
@@ -366,7 +371,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         runOnIO {
             try {
-                val result = applyRegion(Region.FCC, compact)
+                val result = applyRegion(Region.FCC, _state.value.fccMode)
                 publishApplyResult(result)
                 if (result.verdict.outcome != ApplyOutcome.FAILED && _state.value.fccPath == FccPath.LEGACY) {
                     startKeepalive()
@@ -410,14 +415,13 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun fccProfile(compact: Boolean = false): Profiles.Profile {
+    private fun fccProfile(mode: FccMode): Profiles.Profile {
         val model = _state.value.controllerModel
         val started = android.os.SystemClock.elapsedRealtime()
         if (_state.value.isBusy) update { copy(message = "Checking firmware routes…") }
         val discovered = transport.discoverFccRouting(model, ::log)
-        val routing = if (!discovered.routed && compact) {
-            FccRouting.compact(model, transport.isRouterReachable())
-        } else discovered
+        val routing = discovered.forMode(mode, model,
+            wlmAvailable = mode != FccMode.AUTO && (discovered.datagram || transport.isRouterReachable()))
         val path = when {
             routing.routed -> FccPath.ROUTED
             routing.compact -> FccPath.COMPACT
@@ -430,8 +434,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         return Profiles.load(app, if (routing.compact) "fcc_compact.json" else "fcc.json", routing)
     }
 
-    private fun applyRegion(requested: Region, compact: Boolean = false): RegionApplier.Result {
-        val profile = if (requested == Region.CE) Profiles.load(app, "ce_restore.json") else fccProfile(compact)
+    private fun applyRegion(requested: Region, mode: FccMode = FccMode.AUTO): RegionApplier.Result {
+        val profile = if (requested == Region.CE) Profiles.load(app, "ce_restore.json") else fccProfile(mode)
         val started = android.os.SystemClock.elapsedRealtime()
         val sending = "Sending ${profile.frames.size} frames × ${profile.rounds} rounds ($requested)"
         log("$sending · frame ${profile.interFrameDelay} ms · round ${profile.interRoundDelay} ms")
@@ -753,7 +757,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         runOnIO {
             try {
-                val profile = fccProfile()
+                val profile = fccProfile(_state.value.fccMode)
                 val routing = profile.routing
                 val builder = DumlBuilder()
                 // Read-only version inquiries (GENERAL 0x00/0x01).
