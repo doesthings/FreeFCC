@@ -97,4 +97,72 @@ class DumlTransportLoopbackTest {
             )
         }
     }
+
+    @Test
+    fun routedApplyWritesLearnedComponentIndexWithValidCrc() {
+        val telemetry = DumlBuilder().buildFrame(
+            DumlFrame(sender = 0x49, cmdType = 0, cmdSet = 3, cmdId = 12, dst = 130, payload = byteArrayOf(1))
+        )
+        DumlTransport.learnedRoutes.clear()
+        DumlTransport.learnedRoutes.record(telemetry)
+        try {
+            val base = frame(7, 0x19, 9, "c0")
+            ServerSocket(0).use { server ->
+                val received = Collections.synchronizedList(mutableListOf<ByteArray>())
+                val acceptor = thread(isDaemon = true) {
+                    server.accept().use { socket ->
+                        received.add(readFrame(DataInputStream(socket.getInputStream())))
+                    }
+                }
+                val report = DumlTransport().sendFramesDetailed(
+                    frames = listOf(base),
+                    rounds = 1,
+                    interFrameDelayMs = 0,
+                    interRoundDelayMs = 0,
+                    readWindowMs = 20,
+                    port = server.localPort,
+                    datagram = false,
+                    routeFrames = true
+                )
+                acceptor.join(5_000)
+                assertTrue(report.allWritesOk)
+                assertEquals(1, received.size)
+                val written = received[0]
+                assertEquals("dst must carry the learned index 2", 0x49, written[5].toInt() and 0xFF)
+                assertEquals(written.size, DumlBuilder.validFrameLength(written, 0))
+                assertEquals(0x49, report.acks.single().dst)
+            }
+        } finally {
+            DumlTransport.learnedRoutes.clear()
+        }
+    }
+
+    @Test
+    fun passiveListenerLearnsSenderRouteFromProxyTelemetry() {
+        val telemetry = DumlBuilder().buildFrame(
+            DumlFrame(sender = 0x49, cmdType = 0, cmdSet = 3, cmdId = 12, dst = 130, payload = byteArrayOf(1))
+        )
+        DumlTransport.learnedRoutes.clear()
+        try {
+            ServerSocket(0).use { server ->
+                val acceptor = thread(isDaemon = true) {
+                    server.accept().use { socket ->
+                        repeat(10) {
+                            socket.getOutputStream().write(telemetry)
+                            socket.getOutputStream().flush()
+                            Thread.sleep(30)
+                        }
+                        Thread.sleep(300)
+                    }
+                }
+                val transport = DumlTransport()
+                assertTrue(transport.listenTcpPassive(400, server.localPort))
+                acceptor.join(5_000)
+                assertTrue(DumlTransport.learnedRoutes.hasLearnedRoutes())
+                assertEquals("learned index applies to future routed frames", 0x49, DumlTransport.learnedRoutes.destination(9))
+            }
+        } finally {
+            DumlTransport.learnedRoutes.clear()
+        }
+    }
 }

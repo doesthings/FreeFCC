@@ -33,13 +33,13 @@ object WlmProbe {
     private val BIND_PORTS = intArrayOf(7681, 7682, 7683, 7684, 7685, 7690)
 
     /** How long a single bind/response attempt may take. */
-    private const val TIMEOUT_MS = 250
+    private const val TIMEOUT_MS = 600
 
     enum class LinkMode { SDR, TRANSITIONAL, HYBRID, UNKNOWN }
 
     /**
      * Reads the current link mode. Blocks for at most
-     * `BIND_PORTS.size * TIMEOUT_MS` (1.5 s) and returns on the first valid
+     * `BIND_PORTS.size * TIMEOUT_MS` (3.6 s) and returns on the first valid
      * reply.
      */
     fun read(): LinkMode {

@@ -172,7 +172,8 @@ class FccKeepaliveService : Service() {
                         rounds = 1,
                         interFrameDelayMs = cachedInterFrameDelay,
                         readWindowMs = cachedReadWindowMs,
-                        port = cachedPort
+                        port = cachedPort,
+                        routeFrames = true
                     )
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e

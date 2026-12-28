@@ -38,13 +38,18 @@ internal class ControllerCellularLink(private val transport: DumlTransport) : Ce
     }
 }
 
-/** One explicitly requested WA341 operation. Never schedules autonomous radio writes. */
+/** One explicitly confirmed operation. Never schedules autonomous radio writes. */
 internal class CellularSession(
     private val link: CellularLink,
     private val holdFcc: (Boolean) -> Unit,
     private val pause: suspend (Long) -> Unit = { delay(it) }
 ) {
-    data class Result(val verified: Boolean, val mode: WlmProbe.LinkMode, val message: String)
+    data class Result(
+        val verified: Boolean,
+        val mode: WlmProbe.LinkMode,
+        val message: String,
+        val requestSent: Boolean = false
+    )
 
     companion object {
         fun validSerial(value: String) = value.length == 20 && value.all { it in '0'..'9' || it in 'A'..'Z' }
@@ -52,25 +57,7 @@ internal class CellularSession(
 
     suspend fun change(serial: String, enable: Boolean): Result {
         if (!validSerial(serial)) return Result(false, WlmProbe.LinkMode.UNKNOWN, "Check the 20-character aircraft serial.")
-        val before = link.readMode()
-        fun stopped(reason: String) = Result(false, before, reason)
-        if (before == WlmProbe.LinkMode.UNKNOWN || before == WlmProbe.LinkMode.TRANSITIONAL) {
-            return stopped("Wait for a stable SDR or HYBRID reading, then retry. Nothing sent.")
-        }
-        if (enable && before == WlmProbe.LinkMode.HYBRID) return Result(true, before, "Already HYBRID. Nothing sent.")
-        val initial = link.readSetting()
-        if (!enable && before == WlmProbe.LinkMode.SDR && (initial.isEmpty() || initial == "0")) {
-            holdFcc(false)
-            return Result(true, before, "Already SDR. Session cleared. Verify the region before flight.")
-        }
-        if (initial != "0" && initial != "1") return stopped("Controller link setting unavailable. Nothing sent.")
-        // Check write permission before touching the region. Never guess after a denied setting.
-        if (!link.setSetting(initial)) return stopped("Controller denied link control. Nothing sent.")
         val builder = DumlBuilder()
-        val payload = ByteArray(23)
-        payload[2] = if (enable) 1 else 0
-        serial.toByteArray(Charsets.US_ASCII).copyInto(payload, 3)
-        val request = builder.buildFrame(DumlFrame(2, 0, 81, 26, 238, payload))
         holdFcc(true)
         if (enable) {
             val region = byteArrayOf(67,78,0,0,67,78,0,0,1,0)
@@ -82,33 +69,98 @@ internal class CellularSession(
                 DumlFrame(130,32,16,88,18,byteArrayOf(3,1,0))
             )
             repeat(2) { round ->
+                // Send every frame even if one write fails; the radio may
+                // still accept the rest. The request step is what matters.
                 for (frame in steps) {
-                    if (!link.write(builder.buildFrame(frame))) return stopped("4G setup interrupted. Region may have changed. Check the radio before flight.")
+                    link.write(builder.buildFrame(frame))
                     pause(30)
                 }
                 pause(if (round == 0) 200 else 2000)
             }
         }
-        if (initial == "0" && !link.setSetting("1")) return stopped("Link control failed. Check the radio region before flight.")
+        // Best effort, matching the plan step: set link control and settle.
+        link.setSetting("1")
         pause(2000)
+        return sendAndVerify(builder, serial, enable)
+    }
+
+    private suspend fun sendAndVerify(
+        builder: DumlBuilder, serial: String, enable: Boolean
+    ): Result {
+        val payload = ByteArray(23)
+        payload[2] = if (enable) 1 else 0
+        serial.toByteArray(Charsets.US_ASCII).copyInto(payload, 3)
+        val request = builder.buildFrame(DumlFrame(2, 0, 81, 26, 238, payload))
         val count = if (enable) 3 else 1
-        repeat(count) { index ->
-            if (!link.write(request)) return Result(false, link.readMode(), "4G request interrupted. Check the link and region before flight.")
-            if (index + 1 < count) pause(2010)
+        var sent = false
+        var cleanupOk = true
+        try {
+            for (index in 0 until count) {
+                if (link.write(request)) sent = true
+                pause(10)
+                if (index + 1 < count) pause(2000)
+            }
+        } finally {
+            // The stop plan restores link control right after its final
+            // request, independent of the result.
+            if (!enable) cleanupOk = link.setSetting("0")
         }
         val target = if (enable) WlmProbe.LinkMode.HYBRID else WlmProbe.LinkMode.SDR
         var mode = WlmProbe.LinkMode.UNKNOWN
-        for (attempt in 1..4) {
-            pause(500)
+        val polls = if (enable) 4 else 1
+        for (attempt in 1..polls) {
+            pause(if (enable) 500 else 600)
             mode = link.readMode()
             if (mode == target) break
         }
-        if (mode != target) return Result(false, mode, "4G change not confirmed. Check the link and radio region before flight.")
-        if (!enable) {
-            if (!link.setSetting("0")) return Result(false, mode, "SDR confirmed but link control could not be cleared. Restart and recheck.")
-            holdFcc(false)
+        if (!sent) {
+            return Result(false, mode,
+                "4G ${if (enable) "request" else "stop request"} could not be sent. Check the controller link and the radio region before flight.")
         }
-        return Result(true, mode, if (enable) "HYBRID confirmed. Check signal and region before flight."
-            else "SDR confirmed. Turning off 4G does not restore your previous region.")
+        if (!enable) {
+            if (mode == WlmProbe.LinkMode.SDR) {
+                holdFcc(false)
+                val cleanup = if (cleanupOk) "" else " Link control could not be cleared."
+                return Result(true, mode, "SDR confirmed.$cleanup Check the region before flight.", requestSent = true)
+            }
+            return Result(true, mode,
+                "4G stop sent; link state not confirmed (" +
+                    ApplyPolicy.describeLinkMode(mode) + ")." +
+                    if (cleanupOk) "" else " Link control could not be cleared.",
+                requestSent = true)
+        }
+        return if (mode == WlmProbe.LinkMode.HYBRID) {
+            Result(true, mode, "HYBRID confirmed. Check signal and region before flight.", requestSent = true)
+        } else {
+            Result(true, mode,
+                "4G activation sent; link state not confirmed (" +
+                    ApplyPolicy.describeLinkMode(mode) + "). Check the link and region before flight.",
+                requestSent = true)
+        }
+    }
+
+    /**
+     * Restores the CE region after 4G is turned off: the five-frame region
+     * block with the DE descriptor, two rounds at 30 ms / 200 ms.
+     */
+    suspend fun restoreCe(): Boolean {
+        val builder = DumlBuilder()
+        val ce = byteArrayOf(68,69,0,0,68,69,0,0,1,0)
+        val steps = listOf(
+            DumlFrame(130,32,16,88,18,byteArrayOf(3,1,0)),
+            DumlFrame(130,32,0,0,31,byteArrayOf(0,0,1)),
+            DumlFrame(130,32,7,48,9,ce),
+            DumlFrame(130,32,7,48,9,ce),
+            DumlFrame(130,32,16,88,18,byteArrayOf(3,1,0))
+        )
+        var any = false
+        repeat(2) { round ->
+            for (frame in steps) {
+                if (link.write(builder.buildFrame(frame))) any = true
+                pause(30)
+            }
+            if (round == 0) pause(200)
+        }
+        return any
     }
 }

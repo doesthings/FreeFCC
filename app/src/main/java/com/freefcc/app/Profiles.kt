@@ -61,12 +61,15 @@ object Profiles {
             // Allow per-frame override of sender and cmd_type
             val frameSender = if (f.has("sender")) f.getInt("sender") else sender
             val frameCmdType = if (f.has("cmd_type")) f.getInt("cmd_type") else cmdType
+            // The destination is kept as written in the profile; routed
+            // applies resolve it against the live learned route table right
+            // before each frame is sent.
             val inner = builder.buildFrame(DumlFrame(
                 sender = frameSender,
                 cmdType = frameCmdType,
                 cmdSet = f.getInt("s"),
                 cmdId = f.getInt("i"),
-                dst = routing.destination(f.getInt("d")),
+                dst = f.getInt("d"),
                 payload = hexToBytes(f.optString("p", ""))
             ))
             if (useWrapper) wrapFrame(inner) else inner

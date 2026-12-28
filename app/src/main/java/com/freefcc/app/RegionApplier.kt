@@ -35,6 +35,7 @@ class RegionApplier(private val transport: DumlTransport) {
             readWindowMs = profile.readWindowMs,
             port = profile.port,
             datagram = profile.routing.datagram,
+            routeFrames = true,
             onProgress = onProgress
         )
         val writesOk = report.allWritesOk

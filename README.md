@@ -56,7 +56,7 @@ FreeFCC runs on Android 7.1 (API 25) and newer.
 
 On controllers that already have a working package installer, you can install the APK directly. On an RC 2 without one, sideload the helper apps from the SD card as described in [Install Guide](#install-guide) — you need both the APK and (where required) the helpers.
 
-> **Firmware testing:** Version 1.7.1 adds experimental route discovery for newer firmware, including **01.00.0900** (Mini 5 Pro, Avata 360) and **01.00.1000** (Mavic 4 Pro). Physical radio behavior is not confirmed. Test only where permitted, on the ground with motors off. Check the transmission graph independently. Please include your aircraft model, firmware and selected path in [#94](https://github.com/doesthings/FreeFCC/issues/94). **Info → FCC Diagnostic** sends one round of commands.
+> **Firmware testing:** Version 1.7.2 extends route learning for newer firmware, including **01.00.0900** (Mini 5 Pro, Avata 360) and **01.00.1000** (Mavic 4 Pro): routes are learned from single received frames, persist for the connection and are applied at write time. Physical radio behavior is not confirmed. Test only where permitted, on the ground with motors off. Check the transmission graph independently. Please include your aircraft model, firmware and selected path in [#94](https://github.com/doesthings/FreeFCC/issues/94). **Info → FCC Diagnostic** sends one round of commands.
 
 
 ## Compatibility
@@ -154,7 +154,7 @@ Swipe from the right edge to open ATV Launcher. Open the Files app, find your fo
 
 1. Power on the drone and link it to the controller
 2. Open FreeFCC and tap **Connect**
-3. With motors off, start with **Auto** and tap **Enable FCC Mode**. If the result is unverified, **New FW** uses the full 21-frame sequence at link-specific timing even without a route reply. **Compact** uses five frames per round. Selecting a mode does not send anything until you apply or run the diagnostic. Only legacy TCP uses the 2-second hold.
+3. With motors off, start with **Auto** and tap **Enable FCC Mode**. If the result is unverified, **New FW** uses the full 21-frame sequence over the wireless link at link-specific timing once component routes are known from received frames; with no learned route it falls back to the five-frame profile. **Compact** uses five frames per round. Selecting a mode does not send anything until you apply or run the diagnostic. Only legacy TCP uses the 2-second hold.
 4. **Check 4G link** reads the radio. **Monitor while open** checks every 10 seconds without sending activation commands. Read the [4G precautions](#4g) before using experimental controls.
 5. To stop on a legacy link, tap **Stop FCC Mode**. On routed links there is no confirmed CE reset command. Power down the aircraft and controller, then verify the region on restart before flying.
 6. For LED: tap **LED ON** or **LED OFF** (requires DJI Fly running with aircraft connected)
@@ -211,9 +211,9 @@ Each command is a small binary packet with a magic byte (`0x55`), a header with 
 
 ### Region switch and verification
 
-`fcc.json` is sent in two rounds. Auto prefers a direct route reply. If neither link replies, it checks for broadcast tables and indexed senders seen in two distinct valid packets during discovery. It ignores conflicting indices, keeps explicitly addressed destinations intact, and discards observations after each attempt. With no usable routes, Auto keeps the original TCP sequence and timing.
+`fcc.json` is sent in two rounds. Auto prefers a direct route reply. If neither link replies, it checks for broadcast tables and indexed senders. A single valid frame is enough to learn a component route, a later observation overwrites the earlier one, and any valid `0xB8` route-table response is merged regardless of its sender or sequence. Learned routes persist for the connection (cleared when the link is opened again) and are applied to each frame right before it is written while its destination still has no index bits; explicitly addressed destinations are left intact. With no usable routes, Auto keeps the original TCP sequence and timing.
 
-**New FW** and **Compact** prefer the local wireless link when available, except on RM510 and RM700 which use TCP. A failed write is not repeated on another transport. The **Info** diagnostic uses the selected mode. The activity log identifies a direct reply, broadcast, observed sender, or default addresses; it does not prove radio output.
+**New FW** and **Compact** prefer the local wireless link when available, except on RM510 and RM700 which use TCP. **New FW** sends the full 21-frame profile when routes were learned and falls back to the five-frame profile otherwise. A failed write is not repeated on another transport. The **Info** diagnostic uses the selected mode. The activity log identifies a direct reply, broadcast, observed sender, or default addresses; it does not prove radio output.
 
 The full profile includes the RADIO region command (`06:72`), the both-band country-code write (`07:30`, `AU`) and the SDR register write (`09:27`). The compact profile keeps the both-band write but omits the SDR and flight-controller writes.
 
@@ -230,11 +230,13 @@ CE restore (`ce_restore.json`) sends the RADIO reset-to-default frame (`06:72`, 
 
 ### 4G
 
-**Experimental, not verified on hardware. WA341 only.** Activation changes the region to CN and can interrupt the link. Stopping 4G does **not** restore the previous region. Only use it where permitted, on the ground with motors off. Do not fly until you have independently checked the radio region and link. If you cannot confirm your model code, use the status check only.
+**Experimental, not verified on hardware. WA341 only.** Activation changes the region to CN and can interrupt the link. Stopping 4G clears the controller link control and restores the CE region. Only use it where permitted, on the ground with motors off. Do not fly until you have independently checked the radio region and link. If you cannot confirm your model code, use the status check only.
 
-Fit a supported dongle and active SIM, and follow **SIM and APN setup**. Turn off Auto-FCC and Keepalive, check the full 20-character aircraft serial, and confirm the requested action. The app requires a readable link, a writable controller link setting and the wireless router. It sends a targeted request, not the old command sweep. Only a HYBRID reading confirms a cellular link; it does not guarantee internet access.
+Fit a supported dongle and active SIM, and follow **SIM and APN setup**. Turn off Auto-FCC and Keepalive, check the full 20-character aircraft serial, and confirm the requested action. Activation sends the region setup frames, sets the controller link control, then repeats the activation request three times at link timing. Only a HYBRID reading confirms a cellular link; it does not guarantee internet access.
 
-Use **Turn 4G off** with the same aircraft to end the session. FCC stays paused during an incomplete session. Check the radio again after any interruption. Monitoring never reactivates 4G or writes in the background.
+Use **Turn 4G off** with the same aircraft to end the session. The stop request runs once, the controller link control is always cleared afterwards, and the app then restores the CE region with the five-frame DE block. If the link state cannot be confirmed the app reports it honestly; FCC stays paused until a stop confirms SDR. Check the radio again after any interruption. Monitoring never reactivates 4G or writes in the background.
+
+Before FCC or 4G sends (on controllers other than RM510), the app briefly stops the controller's ABC switch and blackbox service, waits up to 600 ms for `init.svc.abc` to report stopped, and restores both afterwards.
 
 ### Profile Format
 
