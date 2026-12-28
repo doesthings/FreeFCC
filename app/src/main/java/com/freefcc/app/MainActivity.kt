@@ -1010,7 +1010,7 @@ private fun CellularControls(state: AppState, viewModel: FccViewModel, serial: S
         conflict -> "Turn off Keepalive and Auto-FCC before changing 4G."
         !valid -> "Enter the aircraft’s 20-character serial above. A model code is not enough."
         state.cellularSession -> "FCC paused. Use the same aircraft to stop this session. Check the region before flight."
-        else -> "Activation changes the radio region to CN. Stopping 4G does not restore the previous region."
+        else -> "Activation changes the radio region to CN. Stopping 4G clears link control and restores the CE region."
     })
     val enabled = valid && !conflict && !state.isHardwareBusy && !state.is4gBusy
     Spacer(Modifier.height(10.dp))
@@ -1031,7 +1031,7 @@ private fun CellularControls(state: AppState, viewModel: FccViewModel, serial: S
             text = {
                 Text("Confirm this is a WA341 with an active dongle, serial ending ${serial.takeLast(4)}, on the ground with motors off. " +
                     (if (turnOn) "This changes the radio region to CN and can interrupt the link. Use only where permitted."
-                    else "This can interrupt the link. It does not restore the earlier region.") +
+                    else "This clears link control, restores the CE region and can interrupt the link.") +
                     " Check the radio before flight.")
             },
             confirmButton = {

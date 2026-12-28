@@ -46,15 +46,19 @@ class FccRoutingTest {
             val bad = table.clone().apply { this[offset] = -1 }
             assertSame("byte $offset", FccRouting.legacy, parse(bad, "rc331", true))
         }
-        val unrelated = table.clone().apply { this[22]=2; this[24]=2; this[38]=2; this[40]=2 }
-        assertSame(FccRouting.legacy, parse(unrelated, "rc331", true))
+        // Routes are learned for every component type, not only the FCC targets.
+        val otherTypes = table.clone().apply { this[22]=2; this[24]=2; this[38]=2; this[40]=2 }
+        val learned = parse(otherTypes, "rc331", true)
+        assertTrue(learned.routed)
+        assertEquals(0xE2, learned.destination(2))
+        assertEquals(0x09, learned.destination(9))
         for (d in 0..255) assertEquals(d, FccRouting.legacy.destination(d))
     }
 
-    @Test fun conflictingIndicesDoNotRedirectTheDevice() {
+    @Test fun laterTableEntryOverwritesEarlierRoute() {
         val ambiguous = table.clone().apply { this[24] = 9 }
         val path = parse(ambiguous, "rc331", true)
-        assertEquals(9, path.destination(9))
+        assertEquals(0x89, path.destination(9))
         assertEquals(0x26, path.destination(6))
     }
 
@@ -62,39 +66,54 @@ class FccRoutingTest {
     private fun telemetry(sender: Int) =
         builder.buildFrame(DumlFrame(sender, 0, 3, 12, 130, byteArrayOf(1)))
 
-    @Test fun passiveSendersRequireDistinctPacketsAndDoNotOutliveDiscovery() {
+    @Test fun singleObservedSenderLearnsRouteAndSurvivesDiscovery() {
         val seen = FccRouting.Observations()
         val frame = telemetry(0x49)
-        seen.record(byteArrayOf(85, 127, 4) + frame + frame)
-        assertSame(FccRouting.legacy, seen.result("rc331", true))
-        seen.record(telemetry(0x49))
+        // Damage ahead of the frame must not hide it; one valid frame is enough.
+        seen.record(byteArrayOf(85, 127, 4) + frame)
         val wireless = seen.result("rc331", true)
+        assertTrue(wireless.routed)
         assertTrue(wireless.datagram)
         assertEquals(0x49, wireless.destination(9))
         assertEquals(0x69, wireless.destination(0x69))
         assertFalse(seen.result("rm700", true).datagram)
         assertSame(FccRouting.legacy, FccRouting.Observations().result("rc331", true))
+        // A later observation overwrites the route; a snapshot is per apply.
         seen.record(telemetry(0x69))
-        assertSame(FccRouting.legacy, seen.result("rc331", false))
         assertEquals(0x49, wireless.destination(9))
+        val updated = seen.result("rc331", false)
+        assertEquals(0x69, updated.destination(9))
+        assertFalse(updated.datagram)
     }
 
-    @Test fun staleDirectedRepliesAndDamagedOrUnrelatedTrafficCannotSelectRoutes() {
+    @Test fun damagedTrafficIsIgnoredAndRouteTableMergesFromDiscoveryReply() {
         val seen = FccRouting.Observations()
-        repeat(2) {
-            seen.record(telemetry(0x49).apply { this[11]++ } + telemetry(0x42) + telemetry(9))
-            seen.record(builder.buildFrame(DumlFrame(0x83,128,0,184,42,table)))
-            seen.record(builder.buildFrame(DumlFrame(0x83,128,0,184,31,table.copyOf(22))))
-            seen.record(builder.buildFrame(DumlFrame(3,0,0,184,31,table)))
-        }
+        val damaged = telemetry(0x49).apply { this[lastIndex] = (this[lastIndex] + 1).toByte() }
+        seen.record(damaged)
         assertSame(FccRouting.legacy, seen.result("rc331", true))
+        // Incidental route-table frames only teach their sender; the table is
+        // merged from the discovery reply payload.
+        seen.record(builder.buildFrame(DumlFrame(0x83,128,0,184,42,table)))
+        assertEquals(0x83, seen.result("rc331", true).destination(3))
+        val routed = seen.result("rc331", true, table)
+        assertEquals(0x49, routed.destination(9))
+        assertEquals(0x83, routed.destination(3))
     }
 
-    @Test fun broadcastTableOverridesAmbiguousTrafficButNotExplicitAddresses() {
+    @Test fun mergeFromCombinesObservationsFromBothLinks() {
+        val wireless = FccRouting.Observations().apply { record(telemetry(0x49)) }
+        val tcp = FccRouting.Observations().apply { record(telemetry(0x27)) }
+        tcp.mergeFrom(wireless)
+        val routed = tcp.result("rc331", false)
+        assertEquals(0x49, routed.destination(9))
+        assertEquals(0x27, routed.destination(7))
+    }
+
+    @Test fun routeTableMergesOverTelemetryButNotExplicitAddresses() {
         val seen = FccRouting.Observations()
         seen.record(telemetry(0x69) + telemetry(0x69))
-        seen.record(builder.buildFrame(DumlFrame(3,128,0,184,31,table)))
-        val path = seen.result("rc331", false)
+        assertEquals(0x69, seen.result("rc331", false).destination(9))
+        val path = seen.result("rc331", false, table)
         assertEquals(0x49, path.destination(9))
         assertEquals(0x92, path.destination(0x92))
         assertFalse(path.datagram)
@@ -114,16 +133,16 @@ class FccRoutingTest {
         assertFalse(path.datagram)
     }
 
-    @Test fun partialDirectTableCanUseMissingBroadcastAddressesWithoutOverridingConflicts() {
+    @Test fun partialDirectTableMergesWithBroadcastRoutesLastWins() {
         val seen = FccRouting.Observations()
-        seen.record(builder.buildFrame(DumlFrame(3, 128, 0, 184, 31, table)))
+        seen.learnTable(table)
         val partial = table.clone().apply {
             this[22] = 0
             this[24] = 9
             this[40] = 9
         }
         val path = seen.result("rc331", true, partial)
-        assertEquals(9, path.destination(9))
+        assertEquals(0xE9, path.destination(9))
         assertEquals(0x83, path.destination(3))
         assertEquals(0xf2, path.destination(18))
         assertEquals(0x26, path.destination(6))
@@ -131,9 +150,7 @@ class FccRoutingTest {
 
     @Test fun tableOnEitherLinkBeatsPassiveAddressesAndDirectReplyComesFirst() {
         val passive = FccRouting.Observations().apply { record(telemetry(0x69) + telemetry(0x69)) }
-        val advertised = FccRouting.Observations().apply {
-            record(builder.buildFrame(DumlFrame(3, 128, 0, 184, 31, table)))
-        }
+        val advertised = FccRouting.Observations().apply { learnTable(table) }
         val wireless = passive.result("rc331", true)
         val tcp = advertised.result("rc331", false)
         assertSame(tcp, wireless.preferStronger(tcp))
@@ -168,7 +185,7 @@ class FccRoutingTest {
         assertFalse(legacy.forMode(FccMode.NEW_FW, "rc331", false).datagram)
     }
 
-    @Test fun routeInquiryAcceptsIndexedSenderButNotNoiseOrStaleReplies() {
+    @Test fun routeInquiryAcceptsAnyValidTableAndIgnoresDamagedOrTruncated() {
         val request = DumlBuilder().buildFrame(DumlFrame(42,64,0,184,3,byteArrayOf()))
         fun reply(sender: Int, payload: ByteArray = table): ByteArray {
             val bytes = DumlBuilder().buildFrame(DumlFrame(sender,128,0,184,42,payload))
@@ -179,12 +196,15 @@ class FccRoutingTest {
             return bytes
         }
         val valid = reply(0x83)
-        val noise = reply(0x86) + valid.clone().apply { this[12] = 1 } +
+        val noise = valid.clone().apply { this[12] = 1 } +
             reply(3, byteArrayOf(1)) + reply(3, table.copyOf(30))
+        // A strict reply match still needs the exact sequence and routing.
         assertNull(DumlBuilder.findResponse(request, valid))
         assertNull(DumlBuilder.findResponse(request, noise, discovery = true))
         assertArrayEquals(table, DumlBuilder.findResponse(request, noise + valid, discovery = true))
+        // Discovery accepts any valid 0xB8 route table, whatever its sender.
+        assertArrayEquals(table, DumlBuilder.findResponse(request, reply(0x86), discovery = true))
         request[6]++
-        assertNull(DumlBuilder.findResponse(request, valid, discovery = true))
+        assertArrayEquals(table, DumlBuilder.findResponse(request, valid, discovery = true))
     }
 }

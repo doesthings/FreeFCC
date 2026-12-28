@@ -7,7 +7,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -88,7 +90,7 @@ enum class FccPath { LEGACY, COMPACT, ROUTED }
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val APP_VERSION = "1.7.1"
+        const val APP_VERSION = "1.7.2"
 
         /**
          * How long a user action waits for a background keepalive write to
@@ -109,6 +111,32 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private val transport = DumlTransport()
     private val prefs = app.getSharedPreferences("freefcc", Context.MODE_PRIVATE)
+    private var routeLearner: Job? = null
+
+    /**
+     * Keeps reading controller telemetry over the local proxy while connected
+     * and teaches the live route table from every valid frame. Never writes
+     * anything.
+     */
+    private fun startRouteLearner() {
+        routeLearner?.cancel()
+        routeLearner = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val connected = transport.listenTcpPassive(600)
+                delay(if (connected) 0 else 500)
+            }
+        }
+    }
+
+    private fun stopRouteLearner() {
+        routeLearner?.cancel()
+        routeLearner = null
+    }
+
+    override fun onCleared() {
+        stopRouteLearner()
+        super.onCleared()
+    }
 
     init {
         // MainActivity.onCreate() calls init() below on every Activity re-creation
@@ -206,6 +234,11 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 return@runOnIO
             }
             try {
+                if (_state.value.cellularSession || _state.value.is4gBusy) {
+                    log("Auto-FCC skipped — 4G is active")
+                    return@runOnIO
+                }
+                DumlTransport.learnedRoutes.clear()
                 // Wait a moment for the UI to render
                 delay(1000)
 
@@ -235,6 +268,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (serial.isNotEmpty()) {
                     prefs.edit().putString("aircraft_serial", serial).apply()
                 }
+                startRouteLearner()
                 update {
                     copy(
                         status = "connected",
@@ -251,7 +285,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 update { copy(status = "applying", isBusy = true, busyProgress = 0f, message = "Applying FCC mode...") }
                 log("Auto-FCC: applying FCC mode...")
 
-                val result = applyRegion(Region.FCC)
+                val result = applyRegion(Region.FCC, _state.value.fccMode)
                 publishApplyResult(result)
 
                 if (result.verdict.outcome != ApplyOutcome.FAILED) {
@@ -298,8 +332,11 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
         runOnIO {
             try {
+                // A learned route belongs to one link session; start clean.
+                DumlTransport.learnedRoutes.clear()
                 if (transport.connectRadio(_state.value.controllerModel, ::log)) {
                     log("Controller connected")
+                    startRouteLearner()
                     val detectedPort = transport.getDetectedPort()
                     log(if (detectedPort > 0) "DUML port detected: $detectedPort" else "Wireless-only connection")
                     // Fast passive probe only at connect; the full probe runs on
@@ -365,7 +402,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun enableFcc() {
-        if (_state.value.cellularSession) return
+        if (_state.value.cellularSession || _state.value.is4gBusy) return
         if (!beginHardwareOp()) {
             log("Hardware busy — please wait for the current operation to finish.")
             return
@@ -424,7 +461,16 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         val started = android.os.SystemClock.elapsedRealtime()
         if (_state.value.isBusy) update { copy(message = "Checking firmware routes…") }
         val wirelessOnly = _state.value.wirelessOnly
-        val discovered = transport.discoverFccRouting(model, ::log, wirelessOnly)
+        var discovered = transport.discoverFccRouting(model, ::log, wirelessOnly)
+        // New FW may rely on component addresses advertised in periodic
+        // telemetry rather than a discovery reply. Listen once before giving up.
+        if (mode == FccMode.NEW_FW && !discovered.routed && !DumlTransport.learnedRoutes.hasLearnedRoutes()) {
+            transport.learnPassively(1500)
+            if (DumlTransport.learnedRoutes.hasLearnedRoutes()) {
+                log("Route table learned from passive telemetry")
+                discovered = transport.discoverFccRouting(model, ::log, wirelessOnly)
+            }
+        }
         check(!wirelessOnly || discovered.wirelessOnly) { "Wireless route lost. Check the aircraft link and retry. Nothing sent." }
         val routing = discovered.forMode(mode, model,
             wlmAvailable = mode != FccMode.AUTO && (discovered.datagram || transport.isRouterReachable()))
@@ -437,7 +483,11 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         val description = routing.describe()
         update { copy(fccPath = path, appliedVia = description) }
         log("$description · discovery ${android.os.SystemClock.elapsedRealtime() - started} ms")
-        return Profiles.load(app, if (routing.compact) "fcc_compact.json" else "fcc.json", routing)
+        // New FW uses the 21-frame profile once component routes are known and
+        // falls back to the 5-frame profile when no route was learned.
+        val hasRoutes = discovered.routed || DumlTransport.learnedRoutes.hasLearnedRoutes()
+        val compact = routing.compact || (mode == FccMode.NEW_FW && !hasRoutes)
+        return Profiles.load(app, if (compact) "fcc_compact.json" else "fcc.json", routing)
     }
 
     private fun applyRegion(requested: Region, mode: FccMode = FccMode.AUTO): RegionApplier.Result {
@@ -446,8 +496,14 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         val sending = "Sending ${profile.frames.size} frames × ${profile.rounds} rounds ($requested)"
         log("$sending · frame ${profile.interFrameDelay} ms · round ${profile.interRoundDelay} ms")
         update { copy(message = sending) }
-        val result = RegionApplier(transport).apply(profile, requested) { progress ->
-            update { copy(busyProgress = progress, message = if (progress == 1f) "Reading radio region…" else sending) }
+        val services = ControllerServices(_state.value.controllerModel)
+        services.begin()
+        val result = try {
+            RegionApplier(transport).apply(profile, requested) { progress ->
+                update { copy(busyProgress = progress, message = if (progress == 1f) "Reading radio region…" else sending) }
+            }
+        } finally {
+            services.end()
         }
         val summary = if (profile.routing.datagram) {
             "Wireless write: ${result.report.acks.size} attempted, ${result.report.count(AckStatus.WRITE_FAILED)} failed"
@@ -601,8 +657,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             !state.isConnected -> "Connect first."
             state.autoFcc || FccKeepaliveService.isRunningFlagSet(app) -> "Turn off Auto-FCC and Keepalive first."
             !CellularSession.validSerial(serial) -> "Enter the full 20-character serial."
-            owner != null && owner != serial -> "Use the aircraft serial that started this session."
-            !enable && owner == null -> "No 4G session to stop."
+            enable && owner != null && owner != serial -> "Use the aircraft serial that started this session."
             else -> null
         }
         if (error != null) {
@@ -618,11 +673,6 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         log("4G $action requested")
         runOnIO {
             try {
-                if (!transport.isRouterReachable()) {
-                    update { copy(fourGMessage = "Wireless router unavailable. Nothing sent.") }
-                    log("4G $action: router unavailable")
-                    return@runOnIO
-                }
                 val session = CellularSession(ControllerCellularLink(transport), holdFcc = { hold ->
                     if (hold && owner == serial) return@CellularSession
                     val edit = prefs.edit()
@@ -632,10 +682,25 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                         fccDetail = "", regionReadback = "", appliedVia = "", lastAckSummary = "",
                         status = "connected", fourGMessage = "Changing 4G link…") }
                 })
-                val result = session.change(serial, enable)
+                val services = ControllerServices(_state.value.controllerModel)
+                services.begin()
+                val result = try {
+                    session.change(serial, enable)
+                } finally {
+                    services.end()
+                }
                 val text = ApplyPolicy.describeLinkMode(result.mode)
-                update { copy(fourGLinkMode = text, fourGMessage = result.message) }
-                log("4G $action: $text · ${result.message}")
+                var message = result.message
+                if (!enable && result.requestSent) {
+                    delay(600)
+                    val ceServices = ControllerServices(_state.value.controllerModel)
+                    ceServices.begin()
+                    val restored = try { session.restoreCe() } finally { ceServices.end() }
+                    message = if (restored) "$message CE region restored." else "$message CE restore did not confirm."
+                    log(if (restored) "4G off: CE region restored" else "4G off: CE restore did not confirm")
+                }
+                update { copy(fourGLinkMode = text, fourGMessage = message) }
+                log("4G $action: $text · $message")
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: IllegalStateException) {
@@ -701,7 +766,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                         interFrameDelayMs = 100,
                         interRoundDelayMs = 0,
                         readWindowMs = 100,
-                        port = profile.port
+                        port = profile.port,
+                        routeFrames = true
                     )
 
                     if (success) anySuccess = true
@@ -804,7 +870,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                 // dst 0 = controller, 3 = aircraft flight controller, 9 = aircraft-side radio.
                 val versions = listOf(0 to "Controller", 3 to "Aircraft FC", 9 to "Aircraft radio").map { (dst, label) ->
                     val frame = builder.buildFrame(
-                        DumlFrame(sender = 130, cmdType = 32, cmdSet = 0, cmdId = 1, dst = routing.destination(dst), payload = ByteArray(0))
+                        DumlFrame(sender = 130, cmdType = 32, cmdSet = 0, cmdId = 1, dst = dst, payload = ByteArray(0))
                     )
                     val payload = transport.queryRadio(frame, 500, routing)
                     label to if (payload == null || payload.isEmpty()) "no response"
@@ -829,7 +895,8 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                     interFrameDelayMs = profile.interFrameDelay,
                     readWindowMs = DIAGNOSTIC_ACK_WINDOW_MS,
                     port = profile.port,
-                    waitForAck = true
+                    waitForAck = true,
+                    routeFrames = true
                 )
 
                 val regionAfter = transport.readRegion(routing = routing)
