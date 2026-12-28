@@ -43,6 +43,10 @@ class FccRouting private constructor(
             source, newFirmware = mode == FccMode.NEW_FW)
     }
 
+    /** Sends over the local proxy when the wireless-link stream cannot be opened. */
+    internal fun fallbackToTcp(): FccRouting =
+        if (!datagram) this else FccRouting(indices, false, compact, source, newFirmware)
+
     /**
      * Learned component route table, mirroring how the controller link
      * addresses components. A sender byte carries the route index in bits 7..5

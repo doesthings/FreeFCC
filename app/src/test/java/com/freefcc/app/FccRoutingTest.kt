@@ -198,6 +198,25 @@ class FccRoutingTest {
         assertFalse(legacy.forMode(FccMode.NEW_FW, "rc331", false).datagram)
     }
 
+    @Test fun fallbackToTcpKeepsRoutesAndProfileButSwitchesTransport() {
+        val routed = parse(table, "rc331", true)
+        assertTrue(routed.datagram)
+        val tcp = routed.fallbackToTcp()
+        assertFalse(tcp.datagram)
+        assertEquals(150L, tcp.frameDelay)
+        assertEquals(400L, tcp.roundDelay)
+        assertEquals(routed.destination(9), tcp.destination(9))
+        assertFalse(tcp.wirelessOnly)
+        // Already-TCP routing is returned unchanged.
+        val legacy = FccRouting.legacy.fallbackToTcp()
+        assertSame(FccRouting.legacy, legacy)
+        // New FW keeps its frame count and timing switches to the TCP rates.
+        val nf = FccRouting.legacy.forMode(FccMode.NEW_FW, "rc331", true).fallbackToTcp()
+        assertFalse(nf.datagram)
+        assertEquals(150L, nf.frameDelay)
+        assertTrue(nf.routed)
+    }
+
     @Test fun routeInquiryAcceptsAnyValidTableAndIgnoresDamagedOrTruncated() {
         val request = DumlBuilder().buildFrame(DumlFrame(42,64,0,184,3,byteArrayOf()))
         fun reply(sender: Int, payload: ByteArray = table): ByteArray {

@@ -864,18 +864,20 @@ class DumlTransport {
     }
 
     /**
-     * A reachable wireless-link router does not prove a cellular link is active.
+     * The wireless-link router accepts a connected stream for frame relay,
+     * so this checks a real connection instead of an always-successful
+     * datagram connect. A reachable router does not prove a cellular link
+     * is active.
      */
     fun isRouterReachable(): Boolean {
         var socket: LocalSocket? = null
         return try {
-            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
+            socket = LocalSocket(LocalSocket.SOCKET_STREAM)
             socket.connect(LocalSocketAddress(WLM_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
             true
         } catch (_: IOException) {
             false
         } catch (_: Throwable) {
-            // Missing datagram-socket API on old Android builds.
             false
         } finally {
             try { socket?.close() } catch (_: IOException) {}
@@ -1057,10 +1059,16 @@ class DumlTransport {
         false
     }
 
+    /**
+     * Writes one frame over the wireless-link router. The router is a stream
+     * endpoint: open a connection to its abstract name, write the frame and
+     * close. Discovery, the link-mode probe and the CE restore use their own
+     * datagram sockets; this is the frame relay path only.
+     */
     private fun sendDatagram(frame: ByteArray, windowMs: Int): Pair<Boolean, ByteArray> {
         return try {
-            LocalSocket(LocalSocket.SOCKET_DGRAM).use { socket ->
-                connectRouter(socket, receive = windowMs > 0)
+            LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
+                connectRouter(socket, receive = false)
                 socket.outputStream.write(frame)
                 true to if (windowMs > 0) receiveDatagrams(socket, listOf(frame), windowMs) else EMPTY_BYTES
             }

@@ -90,7 +90,7 @@ enum class FccPath { LEGACY, COMPACT, ROUTED }
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val APP_VERSION = "1.7.4"
+        const val APP_VERSION = "1.7.5"
 
         /**
          * How long a user action waits for a background keepalive write to
@@ -489,8 +489,10 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
             }
         }
         check(!wirelessOnly || discovered.wirelessOnly) { "Wireless route lost. Check the aircraft link and retry. Nothing sent." }
-        val routing = discovered.forMode(mode, model,
-            wlmAvailable = mode != FccMode.AUTO && (discovered.datagram || transport.isRouterReachable()))
+        val routerOk = transport.isRouterReachable()
+        val preferred = discovered.forMode(mode, model,
+            wlmAvailable = mode != FccMode.AUTO && (discovered.datagram || routerOk))
+        val routing = if (preferred.datagram && !routerOk) preferred.fallbackToTcp() else preferred
         val path = when {
             routing.routed -> FccPath.ROUTED
             routing.compact -> FccPath.COMPACT
