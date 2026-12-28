@@ -144,37 +144,46 @@ class FccRouting private constructor(
         internal fun hasRoutes(data: ByteArray) = decode(data)?.any { it > 0 } == true
 
         /** General 0xB8: 8-byte header, length-delimited groups, then variable host records. */
-        private fun decode(data: ByteArray): IntArray? {
+        internal fun decode(data: ByteArray): IntArray? {
             fun u8(i: Int) = data[i].toInt() and 255
             fun u16(i: Int) = u8(i) or (u8(i + 1) shl 8)
             if (data.size < 8 || u8(0) != 0 || u8(3) != 1) return null
-            val end = 8 + u16(6)
-            if (end > data.size) return null
+            val end = minOf(data.size, 8 + u16(6))
             val indices = IntArray(32)
             var any = false
-            var pos = 8
-            while (pos < end) {
-                if (pos + 5 > end) return null
-                val groupEnd = pos + 3 + u16(pos + 1)
-                if (groupEnd > end || groupEnd < pos + 5) return null
-                val records = u16(pos + 3)
-                pos += 5
-                repeat(records) {
-                    if (pos + 7 > groupEnd) return null
-                    pos += 6 + u8(pos + 5)
-                    if (pos >= groupEnd) return null
-                    val count = u8(pos++)
-                    if (pos + count * 2 > groupEnd) return null
-                    repeat(count) {
-                        val index = u8(pos++)
-                        val type = u8(pos++)
+            var group = 8
+            var groupCount = 0
+            while (group + 5 <= end && groupCount < 64) {
+                groupCount++
+                val groupLen = u16(group + 1)
+                val recordsOffset = group + 3
+                val records = u16(recordsOffset)
+                val groupEnd = minOf(end, recordsOffset + groupLen)
+                var recordOffset = group + 5
+                var recordCount = 0
+                while (recordCount < records && recordOffset + 7 <= groupEnd && recordCount < 256) {
+                    recordCount++
+                    val nameLen = u8(recordOffset + 5)
+                    val countOffset = recordOffset + 6 + nameLen
+                    if (countOffset >= groupEnd) break
+                    val count = u8(countOffset)
+                    var pairOffset = countOffset + 1
+                    var pairs = 0
+                    while (pairs < count) {
+                        if (pairOffset + 2 > groupEnd) break
+                        val index = u8(pairOffset)
+                        val type = u8(pairOffset + 1)
                         if (index in 1..7 && type in indices.indices) {
                             indices[type] = index
                             any = true
                         }
+                        pairs++
+                        pairOffset += 2
                     }
+                    recordOffset = count * 2 + nameLen + 7 + recordOffset
                 }
-                pos = groupEnd
+                if (groupLen <= 0) break
+                group += groupLen + 3
             }
             return indices.takeIf { any }
         }

@@ -9,13 +9,21 @@ internal interface CellularLink {
     fun readSetting(): String
     fun setSetting(value: String): Boolean
     fun write(frame: ByteArray): Boolean
+    /** CE restore frames use the stream path (TCP on RM510/RM700, WLM stream elsewhere). */
+    fun writeCeFrame(frame: ByteArray): Boolean = write(frame)
 }
 
 /** Uses only the app's existing permissions. Never starts or stops controller services. */
-internal class ControllerCellularLink(private val transport: DumlTransport) : CellularLink {
+internal class ControllerCellularLink(
+    private val transport: DumlTransport,
+    private val model: String = ""
+) : CellularLink {
     private val setting = "dbg.wlm_link_ctrl"
+    private val tcpOnly get() = model.equals("rm510", true) || model.equals("rm700", true)
     override fun readMode() = WlmProbe.read()
     override fun write(frame: ByteArray) = transport.writeCellular(frame)
+    override fun writeCeFrame(frame: ByteArray): Boolean =
+        if (tcpOnly) transport.writeTcpOnce(frame) else transport.writeWlmStream(frame)
     override fun readSetting() = propertyCommand("/system/bin/getprop", setting).orEmpty()
     override fun setSetting(value: String): Boolean {
         require(value == "0" || value == "1")
@@ -156,7 +164,7 @@ internal class CellularSession(
         var any = false
         repeat(2) { round ->
             for (frame in steps) {
-                if (link.write(builder.buildFrame(frame))) any = true
+                if (link.writeCeFrame(builder.buildFrame(frame))) any = true
                 pause(30)
             }
             if (round == 0) pause(200)

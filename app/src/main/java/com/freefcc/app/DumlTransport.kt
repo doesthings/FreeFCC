@@ -50,13 +50,13 @@ data class DumlFrame(
  *
  * Reference: https://github.com/o-gs/dji-firmware-tools/blob/master/comm_dat2pcap.py
  */
-class DumlBuilder {
+class DumlBuilder(initialSequence: Int? = null) {
 
     // Random init in [4096, 8191] — matches the DUML sender convention and
     // avoids any collision with the proxy's own sequence space. A fixed value
     // works too (the proxy does not validate seq on the send path), but a
     // random start is the 1:1 match with the reference DUML builder.
-    private val sequenceNumber = AtomicInteger((System.nanoTime() and 0xFFF).toInt() + 0x1000)
+    private val sequenceNumber = AtomicInteger(initialSequence ?: ((System.nanoTime() and 0xFFF).toInt() + 0x1000))
 
     /** Builds a single DUML frame as a byte array, ready to send over TCP. */
     fun buildFrame(frame: DumlFrame): ByteArray {
@@ -239,7 +239,7 @@ class DumlBuilder {
             return null
         }
 
-        private fun isRouteTableResponse(frame: ByteArray): Boolean =
+        internal fun isRouteTableResponse(frame: ByteArray): Boolean =
             (frame[8].toInt() and 0x80) != 0 && frame[9].toInt() == 0 && frame[10] == 0xb8.toByte()
 
         /**
@@ -738,7 +738,7 @@ class DumlTransport {
         // first, and only fall back to the wireless router if it is unreachable.
         if (listenTcpPassive(durationMs)) return
         try {
-            LocalSocket(LocalSocket.SOCKET_DGRAM).use { socket ->
+            LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
                 connectRouter(socket, receive = true)
                 val buf = ByteArray(8192)
                 val deadline = System.currentTimeMillis() + durationMs
@@ -759,6 +759,38 @@ class DumlTransport {
             }
         } catch (_: IOException) {
         } catch (_: SecurityException) {
+        }
+    }
+
+    /**
+     * Holds one read-only connection to the local DUML proxy and teaches the
+     * route table from everything received until [isActive] returns false.
+     * Mirrors the controller link's background receive loop; never writes.
+     */
+    fun listenContinuously(isActive: () -> Boolean) {
+        var socket: Socket? = null
+        try {
+            val port = findWorkingPort()
+            socket = Socket()
+            socket.connect(InetSocketAddress(HOST, port), CONNECT_TIMEOUT_MS)
+            socket.soTimeout = 250
+            val input = socket.getInputStream()
+            val buf = ByteArray(4096)
+            while (isActive()) {
+                val n = try {
+                    input.read(buf)
+                } catch (_: java.net.SocketTimeoutException) {
+                    continue
+                } catch (_: IOException) {
+                    break
+                }
+                if (n < 0) break
+                if (n > 0) learnedRoutes.record(buf.copyOf(n))
+            }
+        } catch (_: IOException) {
+        } catch (_: SecurityException) {
+        } finally {
+            try { socket?.close() } catch (_: IOException) {}
         }
     }
 
@@ -838,23 +870,17 @@ class DumlTransport {
         val requests = listOf(inquiry(3), inquiry(0))
         val wireless = FccRouting.Observations()
         try {
-            LocalSocket(LocalSocket.SOCKET_DGRAM).use { socket ->
-                connectRouter(socket, receive = true)
-                for (request in requests) socket.outputStream.write(routeFrame(request))
-                val data = receiveDatagrams(socket, requests, 1200, discovery = true)
-                wireless.record(data)
-                learnedRoutes.record(data)
-                for (request in requests) {
-                    val reply = DumlBuilder.findResponse(request, data, discovery = true) ?: continue
-                    log("Route table received over WLM")
-                    learnedRoutes.learnTable(reply)
-                    return wireless.result(model, viaWlm = true, reply)
-                }
-                log("WLM: no direct route reply")
+            discoverOverWlmStream(requests, wireless)?.let { reply ->
+                log("Route table received over WLM")
+                learnedRoutes.learnTable(reply)
+                return wireless.result(model, viaWlm = true, reply)
             }
+            log("WLM: no direct route reply")
         } catch (e: IOException) {
             log("WLM unavailable (${e.javaClass.simpleName})")
         } catch (_: SecurityException) {
+            log("WLM restricted")
+        } catch (_: RuntimeException) {
             log("WLM restricted")
         }
         val observed = wireless.result(model, viaWlm = true)
@@ -874,14 +900,112 @@ class DumlTransport {
 
     private fun connectRouter(socket: LocalSocket, receive: Boolean) {
         if (receive) {
-            val name = "freefcc.${android.os.Process.myPid()}.${System.nanoTime()}"
+            val name = "freefcc.discover.${android.os.Process.myPid()}.${System.nanoTime()}"
             socket.bind(LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT))
         }
         socket.connect(LocalSocketAddress(WLM_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
         socket.soTimeout = 150
     }
 
+    /**
+     * Route discovery over the wireless-link router, using the stream socket
+     * the router answers on. Writes [requests], then reads for up to 1200 ms
+     * and returns the first valid 0xB8 route table payload. Every received
+     * frame also teaches the live route table.
+     */
+    private fun discoverOverWlmStream(
+        requests: List<ByteArray>, observations: FccRouting.Observations
+    ): ByteArray? {
+        var socket: LocalSocket? = null
+        try {
+            socket = LocalSocket(LocalSocket.SOCKET_STREAM)
+            connectRouter(socket, receive = true)
+            val out = socket.outputStream
+            for (request in requests) {
+                out.write(routeFrame(request))
+            }
+            out.flush()
+            val input = socket.inputStream
+            val acc = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            val deadline = System.currentTimeMillis() + DISCOVERY_WINDOW_MS
+            while (System.currentTimeMillis() < deadline && acc.size() < 65536) {
+                val n = try {
+                    input.read(buf)
+                } catch (_: java.net.SocketTimeoutException) {
+                    continue
+                } catch (_: IOException) {
+                    break
+                }
+                if (n < 0) break
+                if (n == 0) continue
+                acc.write(buf, 0, n)
+                val bytes = acc.toByteArray()
+                observations.record(bytes)
+                learnedRoutes.record(bytes)
+                scanRouteTable(bytes)?.let { return it }
+            }
+            return null
+        } finally {
+            try { socket?.close() } catch (_: IOException) {}
+        }
+    }
+
+    /** Returns the route table payload if [data] contains a valid 0xB8 response with routes. */
+    internal fun scanRouteTable(data: ByteArray): ByteArray? {
+        var pos = 0
+        while (pos + 13 <= data.size) {
+            val length = DumlBuilder.validFrameLength(data, pos)
+            if (length == 0) {
+                pos++
+                continue
+            }
+            val frame = data.copyOfRange(pos, pos + length)
+            if (DumlBuilder.isRouteTableResponse(frame)) {
+                val payload = frame.copyOfRange(11, length - 2)
+                if (FccRouting.hasRoutes(payload)) return payload
+            }
+            pos += length
+        }
+        return null
+    }
+
     internal fun writeCellular(frame: ByteArray): Boolean = sendDatagram(routeFrame(frame), 0).first
+
+    /**
+     * Writes one frame over the wireless-link router's stream socket and
+     * closes it. Used for the CE region restore block.
+     */
+    internal fun writeWlmStream(frame: ByteArray): Boolean = try {
+        LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
+            connectRouter(socket, receive = false)
+            socket.outputStream.apply {
+                write(routeFrame(frame))
+                flush()
+            }
+            true
+        }
+    } catch (_: IOException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+
+    /** Opens the local DUML proxy, writes one frame and closes it. */
+    internal fun writeTcpOnce(frame: ByteArray): Boolean = try {
+        val port = findWorkingPort()
+        Socket().use { socket ->
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(HOST, port), CONNECT_TIMEOUT_MS)
+            socket.getOutputStream().apply {
+                write(routeFrame(frame))
+                flush()
+            }
+            true
+        }
+    } catch (_: IOException) {
+        false
+    }
 
     private fun sendDatagram(frame: ByteArray, windowMs: Int): Pair<Boolean, ByteArray> {
         return try {
@@ -902,7 +1026,7 @@ class DumlTransport {
      * index bits set (0..31) and fixes the frame CRC. An address that already
      * carries an index, or one with no learned route, is returned unchanged.
      */
-    private fun routeFrame(frame: ByteArray): ByteArray {
+    internal fun routeFrame(frame: ByteArray): ByteArray {
         // LED frames carry an 8-byte 55 CC 30 75 length prefix around the DUML
         // frame; route the inner frame and keep the wrapper intact.
         if (frame.size >= 21 && frame[0] == 0x55.toByte() && frame[1] == 0xCC.toByte() &&
@@ -1044,6 +1168,9 @@ class DumlTransport {
         const val PORT_ALT_4 = 8904
         /** Local wireless-link router. */
         private const val WLM_ABSTRACT = "/duss/mb/0x205"
+
+        /** Route-discovery read window. */
+        private const val DISCOVERY_WINDOW_MS = 1200L
 
         /** TCP connect timeout for all socket opens to the DUML proxy. */
         private const val CONNECT_TIMEOUT_MS = 2000
