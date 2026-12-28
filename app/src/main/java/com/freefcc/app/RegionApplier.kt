@@ -25,7 +25,8 @@ class RegionApplier(private val transport: DumlTransport) {
         profile: Profiles.Profile,
         requested: Region,
         verify: Boolean = true,
-        onProgress: (Float) -> Unit = {}
+        onProgress: (Float) -> Unit = {},
+        onWritesDone: () -> Unit = {}
     ): Result {
         val report = transport.sendFramesDetailed(
             frames = profile.frames,
@@ -38,10 +39,13 @@ class RegionApplier(private val transport: DumlTransport) {
             routeFrames = true,
             onProgress = onProgress
         )
-        val writesOk = report.allWritesOk
+        // Controller services are restored as soon as the frames are out,
+        // before the region is read back.
+        onWritesDone()
+        val writesOk = report.anyWriteOk
         val acked = report.count(AckStatus.ACK_OK)
         val rejected = report.count(AckStatus.ACK_ERROR)
-        val readback = if (verify && writesOk) transport.readRegion(routing = profile.routing) else null
+        val readback = if (verify && writesOk && report.allWritesOk) transport.readRegion(routing = profile.routing) else null
 
         val verdict = ApplyPolicy.decide(
             requested = requested,
@@ -50,6 +54,6 @@ class RegionApplier(private val transport: DumlTransport) {
             rejected = rejected,
             readback = readback
         )
-        return Result(writesOk, acked, rejected, readback, verdict, report)
+        return Result(report.allWritesOk, acked, rejected, readback, verdict, report)
     }
 }

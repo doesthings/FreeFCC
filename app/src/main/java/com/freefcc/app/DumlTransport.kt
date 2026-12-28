@@ -52,11 +52,12 @@ data class DumlFrame(
  */
 class DumlBuilder(initialSequence: Int? = null) {
 
-    // Random init in [4096, 8191] — matches the DUML sender convention and
-    // avoids any collision with the proxy's own sequence space. A fixed value
-    // works too (the proxy does not validate seq on the send path), but a
-    // random start is the 1:1 match with the reference DUML builder.
-    private val sequenceNumber = AtomicInteger(initialSequence ?: ((System.nanoTime() and 0xFFF).toInt() + 0x1000))
+    // One process-wide fetch-and-increment counter starting at 0x1000, shared
+    // by every builder that does not pin its own start. This matches the DUML
+    // sender convention used across the link (each frame consumes the next
+    // sequence number regardless of which operation built it).
+    private val sequenceNumber =
+        if (initialSequence != null) AtomicInteger(initialSequence) else sharedSequence
 
     /** Builds a single DUML frame as a byte array, ready to send over TCP. */
     fun buildFrame(frame: DumlFrame): ByteArray {
@@ -95,6 +96,10 @@ class DumlBuilder(initialSequence: Int? = null) {
     }
 
     companion object {
+
+        // One process-wide fetch-and-increment counter starting at 0x1000,
+        // shared by every builder that does not pin its own start.
+        internal val sharedSequence = AtomicInteger(0x1000)
 
         // CRC-8 table — polynomial 0x8C (reflected of 0x140), 256 entries
         private val CRC8_TABLE = intArrayOf(
@@ -152,11 +157,11 @@ class DumlBuilder(initialSequence: Int? = null) {
             return c and 0xFFFF
         }
 
-        /** Length of one complete DUML v1 frame, or zero for noise, damage or truncation. */
-        internal fun validFrameLength(data: ByteArray, offset: Int): Int {
+        /** Length of one complete DUML frame, or zero for noise, damage or truncation. */
+        internal fun validFrameLength(data: ByteArray, offset: Int, requireVersion: Boolean = true): Int {
             if (data.size - offset < 13 || data[offset].toInt() != 0x55) return 0
             val header = data[offset + 2].toInt()
-            if (header shr 2 != 1) return 0
+            if (requireVersion && header shr 2 != 1) return 0
             val len = (data[offset + 1].toInt() and 255) or ((header and 3) shl 8)
             if (len < 13 || len > data.size - offset) return 0
             if (crc8(data, offset, 3) != (data[offset + 3].toInt() and 255)) return 0
@@ -296,6 +301,9 @@ data class FrameAck(
 
 /** Result of [DumlTransport.sendFramesDetailed]. */
 data class SendReport(val allWritesOk: Boolean, val acks: List<FrameAck>) {
+    /** True when at least one frame write succeeded (the command was sent). */
+    val anyWriteOk: Boolean get() = acks.any { it.status != AckStatus.WRITE_FAILED }
+
     fun count(status: AckStatus) = acks.count { it.status == status }
 
     /** One-line summary, e.g. "ACKs: 38 ok, 2 rejected, 0 unmatched, 2 no reply (of 42)". */
@@ -323,11 +331,20 @@ class DumlTransport {
      */
     private var discoveredPort: Int = -1
 
+    /**
+     * Serialises every connection to the local DUML proxy. The proxy is
+     * sensitive to concurrent clients: a passive route listener must never
+     * hold a connection while a query or a frame send is in flight.
+     */
+    private val proxyLock = Any()
+
     /** Returns the port that was detected, or -1 if none found yet. */
     fun getDetectedPort(): Int = discoveredPort
 
     private fun findWorkingPort(): Int {
-        if (discoveredPort > 0 && isReachable(discoveredPort)) return discoveredPort
+        // The port is detected at connect; probing it before every connection
+        // would open an empty client and can starve the real one.
+        if (discoveredPort > 0) return discoveredPort
         for (p in SCAN_PORTS) {
             if (isReachable(p)) {
                 discoveredPort = p
@@ -391,6 +408,24 @@ class DumlTransport {
         datagram: Boolean = false,
         routeFrames: Boolean = false,
         onProgress: (Float) -> Unit = {}
+    ): SendReport = synchronized(proxyLock) {
+        sendFramesDetailedLocked(
+            frames, rounds, interFrameDelayMs, interRoundDelayMs, readWindowMs, port,
+            waitForAck, datagram, routeFrames, onProgress
+        )
+    }
+
+    private fun sendFramesDetailedLocked(
+        frames: List<ByteArray>,
+        rounds: Int,
+        interFrameDelayMs: Long,
+        interRoundDelayMs: Long,
+        readWindowMs: Int,
+        port: Int,
+        waitForAck: Boolean,
+        datagram: Boolean,
+        routeFrames: Boolean,
+        onProgress: (Float) -> Unit
     ): SendReport {
         if (frames.isEmpty()) return SendReport(false, emptyList())
 
@@ -398,20 +433,21 @@ class DumlTransport {
         // If port is explicitly set (e.g. 40007 for LED), use it directly.
         val effectivePort = if (!datagram && port == PORT) findWorkingPort() else port
 
+        // Resolve the route table once for the whole apply, then send the same
+        // ordered batch in every round (a later observation does not rewrite
+        // frames that were already built for this operation).
+        val outgoing = if (routeFrames) frames.map { routeFrame(it) } else frames
+
         // Attempt every frame regardless of earlier failures, but only report
         // success if every single write succeeded — a partial send is a failed
         // apply, not a success.
         val results = mutableListOf<Boolean>()
         val acks = mutableListOf<FrameAck>()
-        val totalSends = frames.size * rounds
+        val totalSends = outgoing.size * rounds
         var sent = 0
 
         for (round in 0 until rounds) {
-            frames.forEachIndexed { index, frame ->
-                // Resolve the destination against the live learned route table
-                // right before writing, so a route learned during this apply
-                // addresses the next frame.
-                val outFrame = if (routeFrames) routeFrame(frame) else frame
+            outgoing.forEachIndexed { index, outFrame ->
                 val (written, data) = if (datagram) {
                     sendDatagram(outFrame, if (waitForAck) readWindowMs else 0)
                 } else {
@@ -494,6 +530,12 @@ class DumlTransport {
      */
     internal fun sendAndAwaitResponse(
         frame: ByteArray, windowMs: Int = 500, port: Int = PORT, observations: FccRouting.Observations? = null
+    ): ByteArray? = synchronized(proxyLock) {
+        sendAndAwaitResponseLocked(frame, windowMs, port, observations)
+    }
+
+    private fun sendAndAwaitResponseLocked(
+        frame: ByteArray, windowMs: Int, port: Int, observations: FccRouting.Observations?
     ): ByteArray? {
         var socket: Socket? = null
         try {
@@ -738,7 +780,7 @@ class DumlTransport {
         // first, and only fall back to the wireless router if it is unreachable.
         if (listenTcpPassive(durationMs)) return
         try {
-            LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
+            LocalSocket(LocalSocket.SOCKET_DGRAM).use { socket ->
                 connectRouter(socket, receive = true)
                 val buf = ByteArray(8192)
                 val deadline = System.currentTimeMillis() + durationMs
@@ -768,29 +810,16 @@ class DumlTransport {
      * Mirrors the controller link's background receive loop; never writes.
      */
     fun listenContinuously(isActive: () -> Boolean) {
-        var socket: Socket? = null
-        try {
-            val port = findWorkingPort()
-            socket = Socket()
-            socket.connect(InetSocketAddress(HOST, port), CONNECT_TIMEOUT_MS)
-            socket.soTimeout = 250
-            val input = socket.getInputStream()
-            val buf = ByteArray(4096)
-            while (isActive()) {
-                val n = try {
-                    input.read(buf)
-                } catch (_: java.net.SocketTimeoutException) {
-                    continue
-                } catch (_: IOException) {
-                    break
-                }
-                if (n < 0) break
-                if (n > 0) learnedRoutes.record(buf.copyOf(n))
+        // Short, lock-scoped passive reads: the proxy is released between
+        // slices so a query or frame send never waits behind the listener.
+        while (isActive()) {
+            val connected = listenTcpPassive(400)
+            try {
+                Thread.sleep(if (connected) 60 else 250)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
             }
-        } catch (_: IOException) {
-        } catch (_: SecurityException) {
-        } finally {
-            try { socket?.close() } catch (_: IOException) {}
         }
     }
 
@@ -799,7 +828,11 @@ class DumlTransport {
      * anything and teaches the live route table. Returns false when the proxy
      * could not be opened.
      */
-    fun listenTcpPassive(timeoutMs: Int = 600, port: Int = 0): Boolean {
+    fun listenTcpPassive(timeoutMs: Int = 600, port: Int = 0): Boolean = synchronized(proxyLock) {
+        listenTcpPassiveLocked(timeoutMs, port)
+    }
+
+    private fun listenTcpPassiveLocked(timeoutMs: Int, port: Int): Boolean {
         var socket: Socket? = null
         return try {
             val effectivePort = if (port > 0) port else findWorkingPort()
@@ -870,7 +903,7 @@ class DumlTransport {
         val requests = listOf(inquiry(3), inquiry(0))
         val wireless = FccRouting.Observations()
         try {
-            discoverOverWlmStream(requests, wireless)?.let { reply ->
+            discoverOverWlm(requests, wireless)?.let { reply ->
                 log("Route table received over WLM")
                 learnedRoutes.learnTable(reply)
                 return wireless.result(model, viaWlm = true, reply)
@@ -900,7 +933,7 @@ class DumlTransport {
 
     private fun connectRouter(socket: LocalSocket, receive: Boolean) {
         if (receive) {
-            val name = "freefcc.discover.${android.os.Process.myPid()}.${System.nanoTime()}"
+            val name = "ofcc.discover.${android.os.Process.myPid()}.${System.nanoTime()}"
             socket.bind(LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT))
         }
         socket.connect(LocalSocketAddress(WLM_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
@@ -908,34 +941,49 @@ class DumlTransport {
     }
 
     /**
-     * Route discovery over the wireless-link router, using the stream socket
-     * the router answers on. Writes [requests], then reads for up to 1200 ms
-     * and returns the first valid 0xB8 route table payload. Every received
-     * frame also teaches the live route table.
+     * Route discovery over the wireless-link router. The router is a datagram
+     * endpoint: bind a throwaway abstract name, connect, flush each query on
+     * its own and read for up to 1200 ms with 150 ms idle slices. Every
+     * received frame teaches the live route table; the first valid 0xB8
+     * table payload is returned.
      */
-    private fun discoverOverWlmStream(
+    private fun discoverOverWlm(
         requests: List<ByteArray>, observations: FccRouting.Observations
     ): ByteArray? {
         var socket: LocalSocket? = null
         try {
-            socket = LocalSocket(LocalSocket.SOCKET_STREAM)
-            connectRouter(socket, receive = true)
+            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
+            try {
+                val name = "ofcc.discover.${android.os.Process.myPid()}.${System.nanoTime()}"
+                socket.bind(LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT))
+            } catch (_: IOException) {
+                // The router still answers an unbound sender; keep going.
+            } catch (_: RuntimeException) {
+            }
+            socket.connect(LocalSocketAddress(WLM_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
+            socket.soTimeout = 150
             val out = socket.outputStream
             for (request in requests) {
-                out.write(routeFrame(request))
+                try {
+                    out.write(routeFrame(request))
+                    out.flush()
+                } catch (_: IOException) {
+                    // A failed write must not stop the read window.
+                }
             }
-            out.flush()
             val input = socket.inputStream
             val acc = ByteArrayOutputStream()
             val buf = ByteArray(8192)
             val deadline = System.currentTimeMillis() + DISCOVERY_WINDOW_MS
-            while (System.currentTimeMillis() < deadline && acc.size() < 65536) {
+            while (System.currentTimeMillis() < deadline && acc.size() < 262144) {
                 val n = try {
                     input.read(buf)
                 } catch (_: java.net.SocketTimeoutException) {
                     continue
                 } catch (_: IOException) {
-                    break
+                    // Some Android builds surface a datagram receive timeout as
+                    // a plain IOException. Idle is not fatal inside the window.
+                    continue
                 }
                 if (n < 0) break
                 if (n == 0) continue
@@ -955,7 +1003,9 @@ class DumlTransport {
     internal fun scanRouteTable(data: ByteArray): ByteArray? {
         var pos = 0
         while (pos + 13 <= data.size) {
-            val length = DumlBuilder.validFrameLength(data, pos)
+            // The link's own parser checks magic, length and both CRCs but
+            // not the version bits, so accept any version here as well.
+            val length = DumlBuilder.validFrameLength(data, pos, requireVersion = false)
             if (length == 0) {
                 pos++
                 continue
@@ -973,11 +1023,11 @@ class DumlTransport {
     internal fun writeCellular(frame: ByteArray): Boolean = sendDatagram(routeFrame(frame), 0).first
 
     /**
-     * Writes one frame over the wireless-link router's stream socket and
-     * closes it. Used for the CE region restore block.
+     * Writes one frame as an unbound datagram to the wireless-link router and
+     * closes the socket. Used for the CE region restore block.
      */
-    internal fun writeWlmStream(frame: ByteArray): Boolean = try {
-        LocalSocket(LocalSocket.SOCKET_STREAM).use { socket ->
+    internal fun writeWlmDatagram(frame: ByteArray): Boolean = try {
+        LocalSocket(LocalSocket.SOCKET_DGRAM).use { socket ->
             connectRouter(socket, receive = false)
             socket.outputStream.apply {
                 write(routeFrame(frame))
