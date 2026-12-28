@@ -335,6 +335,9 @@ class ReferenceParityTest {
         fun tableFrame(sender: Int, payload: ByteArray = table, seq: Int = 0x4242): ByteArray =
             refBuildFrame(sender, 42, 0, 184, payload, 128, seq)
         val transport = DumlTransport()
+        // The link's parser accepts any version in the length/version byte.
+        val versionZero = refBuildFrame(3, 42, 0, 184, table, 128, 0x4242, version = 0)
+        assertArrayEquals("version 0 table", table, transport.scanRouteTable(versionZero))
         // Any sender index (including indexed senders) and any sequence.
         for (sender in listOf(0x03, 0x86, 0x49, 0xA2)) {
             val stream = ByteArray(7) { 0x11 } + tableFrame(sender)

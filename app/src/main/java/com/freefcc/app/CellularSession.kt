@@ -9,7 +9,7 @@ internal interface CellularLink {
     fun readSetting(): String
     fun setSetting(value: String): Boolean
     fun write(frame: ByteArray): Boolean
-    /** CE restore frames use the stream path (TCP on RM510/RM700, WLM stream elsewhere). */
+    /** CE restore frames use the CE transport path (TCP on RM510/RM700, WLM datagram elsewhere). */
     fun writeCeFrame(frame: ByteArray): Boolean = write(frame)
 }
 
@@ -23,7 +23,7 @@ internal class ControllerCellularLink(
     override fun readMode() = WlmProbe.read()
     override fun write(frame: ByteArray) = transport.writeCellular(frame)
     override fun writeCeFrame(frame: ByteArray): Boolean =
-        if (tcpOnly) transport.writeTcpOnce(frame) else transport.writeWlmStream(frame)
+        if (tcpOnly) transport.writeTcpOnce(frame) else transport.writeWlmDatagram(frame)
     override fun readSetting() = propertyCommand("/system/bin/getprop", setting).orEmpty()
     override fun setSetting(value: String): Boolean {
         require(value == "0" || value == "1")

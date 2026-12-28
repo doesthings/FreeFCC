@@ -90,7 +90,7 @@ enum class FccPath { LEGACY, COMPACT, ROUTED }
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val APP_VERSION = "1.7.3"
+        const val APP_VERSION = "1.7.4"
 
         /**
          * How long a user action waits for a background keepalive write to
@@ -516,9 +516,13 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         val services = ControllerServices(_state.value.controllerModel)
         services.begin()
         val result = try {
-            RegionApplier(transport).apply(profile, requested) { progress ->
-                update { copy(busyProgress = progress, message = if (progress == 1f) "Reading radio region…" else sending) }
-            }
+            RegionApplier(transport).apply(
+                profile, requested,
+                onProgress = { progress ->
+                    update { copy(busyProgress = progress, message = if (progress == 1f) "Reading radio region…" else sending) }
+                },
+                onWritesDone = { services.end() }
+            )
         } finally {
             services.end()
         }

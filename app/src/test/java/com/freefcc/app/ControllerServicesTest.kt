@@ -68,9 +68,32 @@ class ControllerServicesTest {
         pollsUntilStopped = Int.MAX_VALUE
         val s = services("rc331")
         s.begin()
-        assertEquals(10, sleeps.size)
-        assertTrue(sleeps.all { it == 60L })
+        try {
+            assertEquals(10, sleeps.size)
+            assertTrue(sleeps.all { it == 60L })
+            assertEquals("0", props["sys.dji.switch_abc"])
+        } finally {
+            // The guard is process-wide; always release it.
+            s.end()
+        }
+        assertEquals(0, s.activeDepth)
+    }
+
+    @Test fun sharedGuardIsHeldAcrossTwoInstances() {
+        val first = services("rc331")
+        val second = services("rc331")
+        first.begin()
+        second.begin()
+        assertEquals(2, first.activeDepth)
+        // The second instance did not re-run the property writes.
+        assertEquals(listOf("sys.dji.switch_abc=0", "dji.blackbox_service=0"), writes)
+        second.end()
+        assertEquals(1, first.activeDepth)
         assertEquals("0", props["sys.dji.switch_abc"])
+        first.end()
+        assertEquals(0, first.activeDepth)
+        assertEquals("1", props["sys.dji.switch_abc"])
+        assertEquals("1", props["dji.blackbox_service"])
     }
 
     @Test fun endWithoutBeginDoesNothing() {

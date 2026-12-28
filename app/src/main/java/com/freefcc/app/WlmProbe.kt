@@ -8,7 +8,7 @@ import java.io.IOException
  * Reads the radio's actual link mode from the controller's wireless-link
  * service instead of inferring it from whether a socket write succeeded.
  *
- * The service listens on an abstract Unix stream endpoint
+ * The service listens on an abstract Unix datagram endpoint
  * ([SERVICE_ABSTRACT]). We bind a throwaway abstract endpoint of our own,
  * send a fixed 24-byte query and read the reply. Byte 24 of a valid reply is
  * the link mode:
@@ -64,8 +64,8 @@ object WlmProbe {
     private fun readOnce(port: Int): Int? {
         var socket: LocalSocket? = null
         return try {
-            // The service answers on a stream socket.
-            socket = LocalSocket(LocalSocket.SOCKET_STREAM)
+            // The service answers on a datagram socket.
+            socket = LocalSocket(LocalSocket.SOCKET_DGRAM)
             socket.bind(LocalSocketAddress("/duss/mb/0x${Integer.toHexString(port)}", LocalSocketAddress.Namespace.ABSTRACT))
             socket.connect(LocalSocketAddress(SERVICE_ABSTRACT, LocalSocketAddress.Namespace.ABSTRACT))
             socket.soTimeout = TIMEOUT_MS
