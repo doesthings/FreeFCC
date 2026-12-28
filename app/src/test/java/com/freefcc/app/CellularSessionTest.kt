@@ -7,6 +7,7 @@ import org.junit.Test
 class CellularSessionTest {
     private val serial = "1581ABCD12345678WXYZ"
     private val frames = mutableListOf<ByteArray>()
+    private val ceFrames = mutableListOf<ByteArray>()
     private val pauses = mutableListOf<Long>()
     private var mode = WlmProbe.LinkMode.SDR
     private var setting = "0"
@@ -27,6 +28,10 @@ class CellularSessionTest {
             if (frame[9].toInt() == 81 && switchMode) {
                 mode = if (frame[13].toInt() == 1) WlmProbe.LinkMode.HYBRID else WlmProbe.LinkMode.SDR
             }
+            return true
+        }
+        override fun writeCeFrame(frame: ByteArray): Boolean {
+            ceFrames += frame
             return true
         }
     }
@@ -153,10 +158,11 @@ class CellularSessionTest {
 
     @Test fun restoreCeSendsFiveFrameBlockTwice() = runBlocking {
         assertTrue(session.restoreCe())
-        assertEquals(10, frames.size)
+        assertEquals("CE block uses the stream transport path", 0, frames.size)
+        assertEquals(10, ceFrames.size)
         val ce = byteArrayOf(68,69,0,0,68,69,0,0,1,0)
         repeat(2) { round ->
-            val block = frames.drop(round * 5).take(5)
+            val block = ceFrames.drop(round * 5).take(5)
             val shape = block.map { Triple(it[9].toInt(), it[10].toInt(), it[5].toInt()) }
             assertEquals(
                 listOf(Triple(16, 88, 18), Triple(0, 0, 31), Triple(7, 48, 9), Triple(7, 48, 9), Triple(16, 88, 18)),

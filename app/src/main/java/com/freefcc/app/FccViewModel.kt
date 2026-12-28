@@ -90,7 +90,7 @@ enum class FccPath { LEGACY, COMPACT, ROUTED }
 class FccViewModel(private val app: Application) : AndroidViewModel(app) {
 
     companion object {
-        const val APP_VERSION = "1.7.2"
+        const val APP_VERSION = "1.7.3"
 
         /**
          * How long a user action waits for a background keepalive write to
@@ -114,16 +114,16 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     private var routeLearner: Job? = null
 
     /**
-     * Keeps reading controller telemetry over the local proxy while connected
-     * and teaches the live route table from every valid frame. Never writes
+     * Keeps one read-only connection to the local proxy while connected and
+     * teaches the live route table from every valid frame. Never writes
      * anything.
      */
     private fun startRouteLearner() {
         routeLearner?.cancel()
         routeLearner = viewModelScope.launch(Dispatchers.IO) {
             while (isActive) {
-                val connected = transport.listenTcpPassive(600)
-                delay(if (connected) 0 else 500)
+                transport.listenContinuously { isActive }
+                delay(500)
             }
         }
     }
@@ -131,6 +131,22 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
     private fun stopRouteLearner() {
         routeLearner?.cancel()
         routeLearner = null
+    }
+
+    /**
+     * Runs one route discovery right after connecting, so component addresses
+     * are known before the first apply. Discovery only reads and queries the
+     * route table.
+     */
+    private fun primeRoutes() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                transport.discoverFccRouting(
+                    _state.value.controllerModel, ::log, _state.value.wirelessOnly
+                )
+            } catch (_: Exception) {
+            }
+        }
     }
 
     override fun onCleared() {
@@ -367,6 +383,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
                         )
                     }
                     if (serial.isNotEmpty()) log("Aircraft serial: ${DiagnosticReport.maskSerial(serial)}")
+                    primeRoutes()
                 } else {
                     update {
                         copy(
@@ -673,7 +690,7 @@ class FccViewModel(private val app: Application) : AndroidViewModel(app) {
         log("4G $action requested")
         runOnIO {
             try {
-                val session = CellularSession(ControllerCellularLink(transport), holdFcc = { hold ->
+                val session = CellularSession(ControllerCellularLink(transport, _state.value.controllerModel), holdFcc = { hold ->
                     if (hold && owner == serial) return@CellularSession
                     val edit = prefs.edit()
                     if (hold) edit.putString("cellular_aircraft", serial) else edit.remove("cellular_aircraft")

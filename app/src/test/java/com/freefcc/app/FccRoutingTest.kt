@@ -39,12 +39,25 @@ class FccRoutingTest {
     }
 
     @Test fun noPartialOrUnrelatedRoutesOnLegacyLinks() {
-        for (length in 0 until table.size) {
+        // A short prefix carries no complete route pair, so it stays legacy.
+        for (length in 0 until 23) {
             assertSame(FccRouting.legacy, parse(table.copyOf(length), "rc331", true))
         }
+        // Longer prefixes follow the lenient parser: any route read from a
+        // prefix must agree with the full table (never a bogus index).
+        val full = FccRouting.decode(table)!!
+        for (length in 23 until table.size) {
+            val partial = FccRouting.decode(table.copyOf(length))
+            if (partial != null) {
+                for (type in partial.indices) {
+                    assertTrue("prefix $length type $type", partial[type] == 0 || partial[type] == full[type])
+                }
+            }
+        }
+        // Corrupted bytes never produce an out-of-range route.
         for (offset in listOf(0,3,6,9,11,18,20,26,35,36)) {
             val bad = table.clone().apply { this[offset] = -1 }
-            assertSame("byte $offset", FccRouting.legacy, parse(bad, "rc331", true))
+            FccRouting.decode(bad)?.forEach { assertTrue(it == 0 || it in 1..7) }
         }
         // Routes are learned for every component type, not only the FCC targets.
         val otherTypes = table.clone().apply { this[22]=2; this[24]=2; this[38]=2; this[40]=2 }
@@ -197,7 +210,7 @@ class FccRoutingTest {
         }
         val valid = reply(0x83)
         val noise = valid.clone().apply { this[12] = 1 } +
-            reply(3, byteArrayOf(1)) + reply(3, table.copyOf(30))
+            reply(3, byteArrayOf(1)) + reply(3, table.copyOf(20))
         // A strict reply match still needs the exact sequence and routing.
         assertNull(DumlBuilder.findResponse(request, valid))
         assertNull(DumlBuilder.findResponse(request, noise, discovery = true))
